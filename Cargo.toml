@@ -1,0 +1,33 @@
+[package]
+name = "bastion_mls"
+version = "0.1.0"
+edition = "2021"
+description = "OpenMLS (RFC 9420) wrapped as WASM for Bastion high_security chats (H1-H9)"
+license = "LicenseRef-Burakov-Proprietary"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+# `js` feature = wasm support (secure randomness + time via browser APIs).
+openmls = { version = "0.6", features = ["js"] }
+openmls_rust_crypto = "0.3"
+openmls_traits = "0.3"
+openmls_basic_credential = "0.3"
+tls_codec = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+# On wasm32-unknown-unknown, getrandom must use the browser crypto (js feature),
+# otherwise the crypto provider fails to link.
+getrandom = { version = "0.2", features = ["js"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+# wasm-opt (binaryen) is fetched from GitHub at build time; disable it so builds
+# work offline/air-gapped. Re-enable in CI where binaryen is available for size.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
