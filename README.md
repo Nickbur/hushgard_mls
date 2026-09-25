@@ -16,14 +16,10 @@ Output lands in `pkg/` (`bastion_mls_bg.wasm` + JS glue + `.d.ts`) — consumed 
 `bastion_app`. `wasm-opt` is disabled (binaryen is fetched from GitHub at build time);
 re-enable it in CI where binaryen is available for a smaller binary.
 
-Native crypto logic is validated with `cargo test` (a 2-party group create → add via
-Commit+Welcome → application-message roundtrip on P-256).
+Native crypto logic is validated with `cargo test`.
 
-## Status
+Consumed by `bastion_app` via a `file:` dep — build this crate (above) before the app.
 
-- ✅ OpenMLS→WASM build proven; P-256 group lifecycle validated (`cargo test`).
-- ⏳ Next: full `#[wasm_bindgen]` handle API (create/add/remove/join/encrypt/decrypt/
-  process + serialized state persistence), then X.509 credentials (H5) replacing
-  BasicCredential.
-
-Docs: `burakov_docs/bastion/bastion-todo.md` §B5.
+Docs (authoritative — engine API, design rationale, status) →
+`burakov_docs/bastion/bastion-built.md` ("high_security … MLS") + `bastion-todo.md` §B5.
+This README is a pointer, not the content home.
