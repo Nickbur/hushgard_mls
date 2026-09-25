@@ -70,27 +70,35 @@ impl Provider {
     // MemoryStorage.values is a public HashMap<Vec<u8>,Vec<u8>>; we serialize it as
     // a base64-keyed JSON map (the crate's own file-persistence uses the same shape,
     // but that path is fs-based — not usable in wasm).
-    fn from_state(bytes: &[u8]) -> Self {
+    fn from_state(bytes: &[u8]) -> Result<Self, String> {
         let storage = MemoryStorage::default();
         if !bytes.is_empty() {
-            if let Ok(ser) = serde_json::from_slice::<std::collections::HashMap<String, String>>(bytes) {
-                let b64 = base64::engine::general_purpose::STANDARD;
-                let mut map = storage.values.write().unwrap();
-                for (k, v) in ser {
-                    if let (Ok(kb), Ok(vb)) = (b64.decode(&k), b64.decode(&v)) {
-                        map.insert(kb, vb);
-                    }
-                }
+            // MLS-2: fail LOUD on a corrupt blob instead of silently dropping entries. A
+            // half-loaded key store would "succeed" here and then fail to decrypt/commit
+            // later; failing here lets the caller (mlsStore.init, AC6) discard the blob and
+            // re-provision a clean identity.
+            let ser = serde_json::from_slice::<std::collections::HashMap<String, String>>(bytes)
+                .map_err(|e| format!("mls state: top-level parse failed: {e:?}"))?;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            // MLS-6: recover a poisoned lock instead of panicking (unreachable in single-
+            // threaded wasm, but a panic would abort the whole client).
+            let mut map = storage.values.write().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in ser {
+                let kb = b64.decode(&k).map_err(|e| format!("mls state: bad key base64: {e:?}"))?;
+                let vb = b64.decode(&v).map_err(|e| format!("mls state: bad value base64: {e:?}"))?;
+                map.insert(kb, vb);
             }
         }
-        Self { crypto: RustCrypto::default(), storage }
+        Ok(Self { crypto: RustCrypto::default(), storage })
     }
-    fn export(&self) -> Vec<u8> {
+    fn export(&self) -> Result<Vec<u8>, String> {
         let b64 = base64::engine::general_purpose::STANDARD;
-        let map = self.storage.values.read().unwrap();
+        let map = self.storage.values.read().unwrap_or_else(|e| e.into_inner()); // MLS-6
         let ser: std::collections::HashMap<String, String> =
             map.iter().map(|(k, v)| (b64.encode(k), b64.encode(v))).collect();
-        serde_json::to_vec(&ser).unwrap_or_default()
+        // MLS-5: propagate a serialize failure instead of emitting an EMPTY buffer, which would
+        // otherwise overwrite good persisted state with nothing on the next persist().
+        serde_json::to_vec(&ser).map_err(|e| format!("mls state: serialize failed: {e:?}"))
     }
 }
 
@@ -145,19 +153,22 @@ pub struct MlsClient {
 
 #[wasm_bindgen]
 impl MlsClient {
-    /// Restore a client from persisted state (or empty when `state` is omitted).
+    /// Restore a client from persisted state (or empty when `state` is omitted). Fails on a
+    /// corrupt blob (MLS-2) so the caller can discard it and re-provision instead of running on
+    /// a silently half-loaded key store.
     #[wasm_bindgen(constructor)]
-    pub fn new(state: Option<Box<[u8]>>) -> MlsClient {
-        MlsClient {
-            provider: Provider::from_state(state.as_deref().unwrap_or(&[])),
+    pub fn new(state: Option<Box<[u8]>>) -> Result<MlsClient, JsError> {
+        Ok(MlsClient {
+            provider: Provider::from_state(state.as_deref().unwrap_or(&[])).map_err(err)?,
             signer: None,
             cwk: None,
-        }
+        })
     }
 
-    /// Serialize all state (keys + groups) for encrypted-at-rest persistence.
-    pub fn export_state(&self) -> Vec<u8> {
-        self.provider.export()
+    /// Serialize all state (keys + groups) for encrypted-at-rest persistence. Fails (rather than
+    /// returning an empty buffer) if serialization fails, so a bad persist can't wipe good state.
+    pub fn export_state(&self) -> Result<Vec<u8>, JsError> {
+        self.provider.export().map_err(err)
     }
 
     /// Create this device's identity (P-256 signature keypair + credential),
@@ -258,6 +269,27 @@ impl MlsClient {
         self.cwk.clone().ok_or_else(|| JsError::new("no identity"))
     }
 
+    /// MLS-3: `KeyPackageIn::validate` only checks a KeyPackage's self-signature, NOT that its
+    /// credential is CA-issued. In a CA-backed group — one where THIS client is enrolled with an
+    /// X.509 credential — a Basic (unverifiable) member could be minted by a malicious node for a
+    /// victim's userId and added, shown merely "unverified". So once a CA is in play, refuse any
+    /// member whose leaf credential isn't X.509. A dev / unenrolled client (still Basic itself) has
+    /// no CA, so Basic members are still permitted there. Returns `String` (not `JsError`, which
+    /// panics off-wasm) so the check is unit-testable; `add_member` wraps it with `err`.
+    fn require_verifiable_member(&self, kp: &KeyPackage) -> Result<(), String> {
+        let adder_is_x509 = self
+            .cwk
+            .as_ref()
+            .is_some_and(|c| c.credential.credential_type() == CredentialType::X509);
+        if adder_is_x509 && kp.leaf_node().credential().credential_type() != CredentialType::X509 {
+            return Err(
+                "high_security: refusing to add a non-X.509 (unverified) member to a CA-backed group"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// A fresh KeyPackage (publish so others can add this device). Returns the
     /// serialized KeyPackage; its private material is persisted in state.
     pub fn create_key_package(&mut self) -> Result<Vec<u8>, JsError> {
@@ -317,6 +349,8 @@ impl MlsClient {
         let kp = kp_in
             .validate(self.provider.crypto(), ProtocolVersion::Mls10)
             .map_err(err)?;
+        // MLS-3: reject an unverifiable (non-X.509) member in a CA-backed group.
+        self.require_verifiable_member(&kp).map_err(err)?;
         let (commit, welcome, _gi) = group
             .add_members(&self.provider, self.signer()?, &[kp])
             .map_err(err)?;
@@ -395,7 +429,13 @@ impl MlsClient {
                 group.merge_staged_commit(&self.provider, *staged).map_err(err)?;
                 Ok(Decoded { kind: "commit".into(), content: vec![] })
             }
-            _ => Ok(Decoded { kind: "other".into(), content: vec![] }),
+            // MLS-7: the app's DS protocol only ever exchanges application messages + self-contained
+            // Commits (add_member/remove_members). A bare Proposal / external-join proposal (or any
+            // other content) is unexpected and was previously swallowed as "other" — reject it loudly
+            // so a misbehaving or incompatible peer is surfaced instead of silently dropped.
+            _ => Err(JsError::new(
+                "unexpected MLS message (protocol carries application messages + full commits only)",
+            )),
         }
     }
 }
@@ -413,12 +453,12 @@ mod tests {
     #[test]
     fn x509_credential_lifecycle() {
         // X.509 credentials (H5) carry the enrolled cert chain (opaque to MLS here).
-        let mut alice = MlsClient::new(None);
+        let mut alice = MlsClient::new(None).unwrap();
         alice.create_identity("alice").unwrap();
         alice.set_certificate(b"cert-chain-alice").unwrap();
         let gid = alice.create_group(None).unwrap();
 
-        let mut bob = MlsClient::new(None);
+        let mut bob = MlsClient::new(None).unwrap();
         bob.create_identity("bob").unwrap();
         bob.set_certificate(b"cert-chain-bob").unwrap();
         let kp = bob.create_key_package().unwrap();
@@ -439,12 +479,12 @@ mod tests {
     #[test]
     fn two_party_roundtrip_with_persistence() {
         // Alice: identity + group; Bob: identity + KeyPackage.
-        let mut alice = MlsClient::new(None);
+        let mut alice = MlsClient::new(None).unwrap();
         let alice_pub = alice.create_identity("alice").unwrap();
         let gid = alice.create_group(None).unwrap();
         assert_eq!(alice.group_epoch(&gid).unwrap(), 0);
 
-        let mut bob = MlsClient::new(None);
+        let mut bob = MlsClient::new(None).unwrap();
         bob.create_identity("bob").unwrap();
         let bob_kp = bob.create_key_package().unwrap();
 
@@ -455,8 +495,8 @@ mod tests {
 
         // Persistence: Alice reloads from her exported state before messaging.
         // (In the app, JS persists (name, sigPub) alongside the encrypted blob.)
-        let alice_state = alice.export_state();
-        let mut alice2 = MlsClient::new(Some(alice_state.into_boxed_slice()));
+        let alice_state = alice.export_state().unwrap();
+        let mut alice2 = MlsClient::new(Some(alice_state.into_boxed_slice())).unwrap();
         alice2.load_identity("alice", &alice_pub).unwrap();
 
         // Bob joins from the Welcome + post-merge ratchet tree.
@@ -473,11 +513,11 @@ mod tests {
     #[test]
     fn remove_member_rotates() {
         // Alice creates a group and adds Bob.
-        let mut alice = MlsClient::new(None);
+        let mut alice = MlsClient::new(None).unwrap();
         alice.create_identity("alice").unwrap();
         let gid = alice.create_group(None).unwrap();
 
-        let mut bob = MlsClient::new(None);
+        let mut bob = MlsClient::new(None).unwrap();
         bob.create_identity("bob").unwrap();
         let bob_kp = bob.create_key_package().unwrap();
         let add = alice.add_member(&gid, &bob_kp).unwrap();
@@ -506,5 +546,57 @@ mod tests {
         // Alice (sole remaining member) can still send after the rotation.
         let ct = alice.encrypt(&gid, b"post-removal").unwrap();
         assert!(!ct.is_empty());
+    }
+
+    #[test]
+    fn corrupt_state_fails_loud() {
+        // MLS-2: a corrupt blob must ERROR (so the constructor propagates it and the caller
+        // re-provisions), not silently start on a half-loaded store. Tested at the Provider layer,
+        // which returns Result<_, String>: the public constructor wraps this in a JsError, whose
+        // construction panics off-wasm — so the Err path can only be exercised natively here.
+        assert!(Provider::from_state(b"not json").is_err()); // non-JSON top level
+        assert!(Provider::from_state(br#"{"a":"@@@"}"#).is_err()); // valid map, non-base64 value
+        assert!(Provider::from_state(b"").is_ok()); // empty = fresh client, not an error
+    }
+
+    #[test]
+    fn ca_backed_group_rejects_basic_member() {
+        // A validated KeyPackage from an UNENROLLED bob carries a Basic credential.
+        let mut bob = MlsClient::new(None).unwrap();
+        bob.create_identity("bob").unwrap();
+        let basic_kp_bytes = bob.create_key_package().unwrap();
+        let validate = |c: &MlsClient| {
+            KeyPackageIn::tls_deserialize_exact(&basic_kp_bytes)
+                .unwrap()
+                .validate(c.provider.crypto(), ProtocolVersion::Mls10)
+                .unwrap()
+        };
+
+        // MLS-3: an ENROLLED (X.509) admin refuses the unverifiable Basic member.
+        let mut alice = MlsClient::new(None).unwrap();
+        alice.create_identity("alice").unwrap();
+        alice.set_certificate(b"cert-chain-alice").unwrap();
+        assert!(alice.require_verifiable_member(&validate(&alice)).is_err());
+
+        // Dev path: an unenrolled (Basic) admin has no CA → Basic members are still allowed.
+        let mut dev = MlsClient::new(None).unwrap();
+        dev.create_identity("dev").unwrap();
+        assert!(dev.require_verifiable_member(&validate(&dev)).is_ok());
+        // (The X.509-adder + X.509-member happy path is covered by `x509_credential_lifecycle`,
+        // which adds a certificated bob through the full `add_member`.)
+    }
+
+    #[test]
+    fn exported_state_roundtrips_clean() {
+        // MLS-5: a real exported blob is non-empty and round-trips back into a working client
+        // (the Ok path, which never constructs a JsError).
+        let mut alice = MlsClient::new(None).unwrap();
+        let pubkey = alice.create_identity("alice").unwrap();
+        let gid = alice.create_group(None).unwrap();
+        let blob = alice.export_state().unwrap();
+        assert!(!blob.is_empty());
+        let mut restored = MlsClient::new(Some(blob.into_boxed_slice())).unwrap();
+        restored.load_identity("alice", &pubkey).unwrap();
+        assert!(restored.has_group(&gid));
     }
 }
