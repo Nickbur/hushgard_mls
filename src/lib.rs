@@ -19,6 +19,11 @@ use wasm_bindgen::prelude::*;
 /// FIPS P-256 ciphersuite (H3).
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256;
 
+/// Exporter label of the call-media key (domain separation from any other exported secret).
+const CALL_SECRET_LABEL: &str = "bastion-call-e2ee-v1";
+/// Call-media key length in bytes.
+const CALL_SECRET_LEN: usize = 32;
+
 /// Advertise support for BOTH Basic and X.509 credentials (H5) + our ciphersuite,
 /// so members with X.509 certs can be added.
 fn caps() -> Capabilities {
@@ -328,6 +333,27 @@ impl MlsClient {
         Ok(self.load_group(group_id)?.epoch().as_u64() as u32)
     }
 
+    /// The call-media E2EE key of a high_security group: a 32-byte MLS exporter secret
+    /// (RFC 9420 §8.5) of the CURRENT epoch under the fixed label [`CALL_SECRET_LABEL`],
+    /// bound to one call by `context` (the call id). Every member in the same epoch derives
+    /// the identical key; any Commit (member added/removed) changes it, so a removed member
+    /// cannot derive the key of a later epoch.
+    pub fn export_call_secret(&self, group_id: &[u8], context: &[u8]) -> Result<Vec<u8>, JsError> {
+        self.call_secret(group_id, context).map_err(err)
+    }
+
+    /// Inner layer of `export_call_secret` returning `String` errors so it is unit-testable natively
+    /// (a `JsError` cannot be constructed off-wasm).
+    fn call_secret(&self, group_id: &[u8], context: &[u8]) -> Result<Vec<u8>, String> {
+        let gid = GroupId::from_slice(group_id);
+        let group = MlsGroup::load(self.provider.storage(), &gid)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| "group not found".to_string())?;
+        group
+            .export_secret(&self.provider, CALL_SECRET_LABEL, context, CALL_SECRET_LEN)
+            .map_err(|e| format!("{e:?}"))
+    }
+
     /// Whether this client already holds the group (has joined / created it). Lets the
     /// UI show a "waiting to be admitted" state for a new device (H8) not yet added.
     pub fn has_group(&self, group_id: &[u8]) -> bool {
@@ -584,6 +610,43 @@ mod tests {
         assert!(dev.require_verifiable_member(&validate(&dev)).is_ok());
         // (The X.509-adder + X.509-member happy path is covered by `x509_credential_lifecycle`,
         // which adds a certificated bob through the full `add_member`.)
+    }
+
+    #[test]
+    fn call_secret_is_shared_per_epoch_and_per_call() {
+        // Alice + Bob in one group (epoch 1 after the add).
+        let mut alice = MlsClient::new(None).unwrap();
+        alice.create_identity("alice").unwrap();
+        let gid = alice.create_group(None).unwrap();
+        let mut bob = MlsClient::new(None).unwrap();
+        bob.create_identity("bob").unwrap();
+        let bob_kp = bob.create_key_package().unwrap();
+        let add = alice.add_member(&gid, &bob_kp).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        let tree = alice.export_tree(&gid).unwrap();
+        bob.join(&add.welcome, &tree).unwrap();
+
+        // Same epoch + same call → both members derive the identical 32-byte key.
+        let a1 = alice.call_secret(&gid, b"call-1").unwrap();
+        let b1 = bob.call_secret(&gid, b"call-1").unwrap();
+        assert_eq!(a1.len(), 32);
+        assert_eq!(a1, b1);
+        // Another call in the same epoch gets a different key.
+        assert_ne!(a1, alice.call_secret(&gid, b"call-2").unwrap());
+
+        // A Commit (here: Carol joins) moves the group to a new epoch → a different key.
+        let mut carol = MlsClient::new(None).unwrap();
+        carol.create_identity("carol").unwrap();
+        let carol_kp = carol.create_key_package().unwrap();
+        let add2 = alice.add_member(&gid, &carol_kp).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        bob.process(&gid, &add2.commit).unwrap();
+        let a2 = alice.call_secret(&gid, b"call-1").unwrap();
+        assert_ne!(a1, a2);
+        assert_eq!(a2, bob.call_secret(&gid, b"call-1").unwrap());
+
+        // An unknown group is an error, not a key.
+        assert!(alice.call_secret(b"no-such-group", b"call-1").is_err());
     }
 
     #[test]
