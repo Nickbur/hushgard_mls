@@ -1,0 +1,19 @@
+{
+    "name": "bastion_mls",
+    "private": true,
+    "version": "1.0.0",
+    "type": "module",
+    "description": "Command list for the bastion_mls Rust crate (OpenMLS compiled to WebAssembly) — a convenience wrapper around cargo and wasm-pack.",
+    "scripts": {
+        "fix": "cargo fmt --all && cargo clippy --fix --allow-dirty --allow-staged --all-targets",
+        "build": "cargo clippy --all-targets -- -D warnings && cargo test --release && wasm-pack build --target web --release",
+        "re-install-npm": "cargo clean && cargo build",
+        "prepare": "husky || exit 0"
+    },
+    "devDependencies": {
+        "husky": "9.1.7"
+    },
+    "engines": {
+        "node": ">=24.16.0"
+    }
+}
