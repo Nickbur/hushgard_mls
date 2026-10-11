@@ -35,4 +35,4 @@ re-enable it in CI where binaryen is available for a smaller binary.
 Native crypto logic is validated with `cargo test`.
 
 Consumed by `bastion_app` via a `file:` dep — build this crate (above) before the app.
-`npm run re-install-npm` in `bastion_app` runs all three steps for you (Rust must be installed).
+`npm run re-install-deps` in `bastion_app` runs all three steps for you (Rust must be installed).

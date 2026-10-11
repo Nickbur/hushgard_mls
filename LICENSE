@@ -1,0 +1,74 @@
+Burakov Source License 1.0
+(based on the Business Source License 1.1)
+
+Copyright (c) 2026 Mykola Burakov
+
+This license is a modified version of the Business Source License 1.1 (“BUSL-1.1”).
+Unless you have received prior written authorization from Mykola Burakov, your rights are
+limited as follows.
+
+1. DEFINITIONS
+   “Licensed Work” — the software and accompanying materials made available under this license.
+   “Non-Production Use” — any use that is not provided to third parties as part of a product
+   or service and is not used to support the internal operation of a production system.
+   “Non-Commercial Use” — any use from which you or your organization do not directly or
+   indirectly derive commercial advantage or monetary compensation.
+   “Competing Product or Service” — anything that substantially substitutes for, or provides
+   similar functionality to, the Licensed Work.
+
+2. LICENSE GRANT
+   Subject to the limitations below, Mykola Burakov grants you a non-exclusive, worldwide,
+   non-transferable, non-sublicensable license to
+   a. **view and study** the source code;
+   b. **use** the Licensed Work solely for Non-Production, Non-Commercial and
+   Non-Competing purposes;
+   c. **modify** and **distribute** your modifications, provided such activities remain
+   within the purposes described in 2(b) and include this license.
+
+3. LIMITATIONS
+   The Licensed Work or any derivative **must not** be
+   a. used, modified or distributed in production;
+   b. used in any commercial context, including SaaS or internal
+   revenue-generating activities;
+   c. used to create, test, operate or distribute a Competing Product or Service;
+   d. relicensed or made available under terms inconsistent with this license.
+
+4. NO CHANGE DATE
+   No automatic change to a more permissive license is contemplated or promised.
+   All rights not expressly granted are reserved by Mykola Burakov.
+
+5. PATENT GRANT
+   Mykola Burakov grants you a non-exclusive, worldwide, non-transferable,
+   non-sublicensable, royalty-free patent license to make, have made, use, offer to sell,
+   sell, import and otherwise transfer the Licensed Work solely as permitted in Section 2.
+
+6. TERMINATION
+   Your rights terminate automatically if you violate any term of this license. Upon
+   termination you must cease all use, modification and distribution of the Licensed Work
+   and destroy all copies in your possession or control.
+
+7. DISCLAIMER OF WARRANTY
+   THE LICENSED WORK IS PROVIDED “AS IS” WITHOUT WARRANTY OF ANY KIND.
+   MYKOLA BURAKOV DISCLAIMS ALL WARRANTIES, EXPRESS OR IMPLIED, INCLUDING
+   WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE
+   AND NON-INFRINGEMENT.
+
+8. LIMITATION OF LIABILITY
+   IN NO EVENT WILL MYKOLA BURAKOV BE LIABLE FOR ANY DAMAGES, INCLUDING
+   LOST PROFITS OR OTHER CONSEQUENTIAL DAMAGES, ARISING OUT OF THE
+   USE OR INABILITY TO USE THE LICENSED WORK, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGES.
+
+9. TRADEMARKS
+   This license does not grant you any rights in the trademarks, service marks
+   or logos of Mykola Burakov, including the “burakov” and “Bastion” brands.
+
+10. GOVERNING LAW
+   This license is governed by the laws of Ukraine, without regard to its conflict-of-laws
+   rules. Any dispute is subject to the competent courts of Ukraine; please contact
+   support@burakov.net to try to resolve it first.
+
+Bastion is a commercial product. Running it in production or for any commercial purpose
+requires a valid Bastion commercial/production license validated by the central plane.
+For commercial terms (self-hosted and managed plans), see https://bastion-chat.com or
+contact <support@burakov.net>.
