@@ -649,6 +649,155 @@ mod tests {
         assert!(alice.call_secret(b"no-such-group", b"call-1").is_err());
     }
 
+    /// Alice (identity + group) and a fresh Bob key package.
+    fn alice_with_group(gid: Option<&[u8]>) -> (MlsClient, Vec<u8>) {
+        let mut alice = MlsClient::new(None).unwrap();
+        alice.create_identity("alice").unwrap();
+        let gid = alice.create_group(gid.map(Box::<[u8]>::from)).unwrap();
+        (alice, gid)
+    }
+
+    fn bob_key_package(name: &str, cert: Option<&[u8]>) -> (MlsClient, Vec<u8>) {
+        let mut bob = MlsClient::new(None).unwrap();
+        bob.create_identity(name).unwrap();
+        if let Some(c) = cert {
+            bob.set_certificate(c).unwrap();
+        }
+        let kp = bob.create_key_package().unwrap();
+        (bob, kp)
+    }
+
+    #[test]
+    fn p256_ciphersuite_returns_expected_id() {
+        // MLS_128_DHKEMP256_AES128GCM_SHA256_P256 = 0x0002 (RFC 9420 §17.1).
+        assert_eq!(p256_ciphersuite(), 2);
+    }
+
+    #[test]
+    fn create_group_with_explicit_id_is_pinned() {
+        let (alice, gid) = alice_with_group(Some(b"chat-42"));
+        assert_eq!(gid, b"chat-42");
+        assert!(alice.has_group(b"chat-42"));
+        assert_eq!(alice.group_epoch(b"chat-42").unwrap(), 0);
+        // A generated id differs from the pinned one and is non-empty.
+        let (_other, generated) = alice_with_group(None);
+        assert!(!generated.is_empty());
+        assert_ne!(generated, gid);
+    }
+
+    #[test]
+    fn add_result_getters_return_commit_and_welcome_bytes() {
+        let (mut alice, gid) = alice_with_group(None);
+        let (mut bob, kp) = bob_key_package("bob", None);
+        let add = alice.add_member(&gid, &kp).unwrap();
+
+        // Getters hand out the staged bytes (repeatable, owned copies).
+        let commit = add.commit();
+        let welcome = add.welcome();
+        assert!(!commit.is_empty());
+        assert!(!welcome.is_empty());
+        assert_ne!(commit, welcome);
+        assert_eq!(commit, add.commit);
+        assert_eq!(welcome, add.welcome);
+
+        // The welcome getter output is a valid Welcome that Bob can join with.
+        alice.merge_commit(&gid).unwrap();
+        let tree = alice.export_tree(&gid).unwrap();
+        assert_eq!(bob.join(&welcome, &tree).unwrap(), gid);
+    }
+
+    #[test]
+    fn group_members_lists_x509_certs_and_basic_as_empty() {
+        // The credential is captured at group creation, so enroll BEFORE creating the group.
+        let mut alice = MlsClient::new(None).unwrap();
+        alice.create_identity("alice").unwrap();
+        alice.set_certificate(b"cert-chain-alice").unwrap();
+        let gid = alice.create_group(None).unwrap();
+        let (_bob, kp) = bob_key_package("bob", Some(b"cert-chain-bob"));
+        alice.add_member(&gid, &kp).unwrap();
+        alice.merge_commit(&gid).unwrap();
+
+        let members: Vec<serde_json::Value> =
+            serde_json::from_str(&alice.group_members(&gid).unwrap()).unwrap();
+        assert_eq!(members.len(), 2);
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut certs: Vec<String> = members
+            .iter()
+            .map(|m| m["cert"].as_str().unwrap().to_string())
+            .collect();
+        certs.sort();
+        let mut expected = vec![b64.encode(b"cert-chain-alice"), b64.encode(b"cert-chain-bob")];
+        expected.sort();
+        assert_eq!(certs, expected);
+
+        // A Basic-credential group reports an empty cert for its sole member.
+        let (basic, bgid) = alice_with_group(None);
+        let solo: Vec<serde_json::Value> =
+            serde_json::from_str(&basic.group_members(&bgid).unwrap()).unwrap();
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0]["index"].as_u64().unwrap(), 0);
+        assert_eq!(solo[0]["cert"].as_str().unwrap(), "");
+    }
+
+    #[test]
+    fn clear_commit_discards_pending_add() {
+        let (mut alice, gid) = alice_with_group(None);
+        let (_bob, bob_kp) = bob_key_package("bob", None);
+        alice.add_member(&gid, &bob_kp).unwrap();
+
+        // DS rejected the commit: drop it; the epoch and roster are unchanged.
+        alice.clear_commit(&gid).unwrap();
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 0);
+        let members: Vec<serde_json::Value> =
+            serde_json::from_str(&alice.group_members(&gid).unwrap()).unwrap();
+        assert_eq!(members.len(), 1);
+
+        // The group is usable again: a fresh add + merge advances the epoch with 2 members.
+        let (_carol, carol_kp) = bob_key_package("carol", None);
+        alice.add_member(&gid, &carol_kp).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 1);
+        let after: Vec<serde_json::Value> =
+            serde_json::from_str(&alice.group_members(&gid).unwrap()).unwrap();
+        assert_eq!(after.len(), 2);
+    }
+
+    #[test]
+    fn export_call_secret_matches_across_members_and_differs_per_context() {
+        let (mut alice, gid) = alice_with_group(None);
+        let (mut bob, kp) = bob_key_package("bob", None);
+        let add = alice.add_member(&gid, &kp).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        let tree = alice.export_tree(&gid).unwrap();
+        bob.join(&add.welcome(), &tree).unwrap();
+
+        let a = alice.export_call_secret(&gid, b"call-1").unwrap();
+        let b = bob.export_call_secret(&gid, b"call-1").unwrap();
+        assert_eq!(a.len(), CALL_SECRET_LEN);
+        assert_eq!(a, b);
+        assert_ne!(a, alice.export_call_secret(&gid, b"call-2").unwrap());
+    }
+
+    #[test]
+    fn process_commit_merges_and_reports_commit_kind() {
+        let (mut alice, gid) = alice_with_group(None);
+        let (mut bob, bob_kp) = bob_key_package("bob", None);
+        let add = alice.add_member(&gid, &bob_kp).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        let tree = alice.export_tree(&gid).unwrap();
+        bob.join(&add.welcome(), &tree).unwrap();
+
+        // Carol joins via a Commit that Bob processes: kind "commit", epoch advances.
+        let (_carol, carol_kp) = bob_key_package("carol", None);
+        let add2 = alice.add_member(&gid, &carol_kp).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        let decoded = bob.process(&gid, &add2.commit()).unwrap();
+        assert_eq!(decoded.kind(), "commit");
+        assert!(decoded.content().is_empty());
+        assert_eq!(bob.group_epoch(&gid).unwrap(), 2);
+        assert_eq!(bob.group_epoch(&gid).unwrap(), alice.group_epoch(&gid).unwrap());
+    }
+
     #[test]
     fn exported_state_roundtrips_clean() {
         // MLS-5: a real exported blob is non-empty and round-trips back into a working client
