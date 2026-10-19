@@ -7,7 +7,7 @@
     "license": "LicenseRef-Burakov-Source-1.0",
     "scripts": {
         "fix": "cargo fmt --all && cargo clippy --fix --allow-dirty --allow-staged --all-targets",
-        "build": "cargo clippy --all-targets -- -D warnings && cargo llvm-cov --release --summary-only --fail-under-lines 80 --fail-under-functions 80 --fail-under-regions 80 && wasm-pack build --target web --release",
+        "build": "cargo clippy --all-targets -- -D warnings && cargo llvm-cov --release --summary-only --fail-under-lines 80 --fail-under-functions 80 --fail-under-regions 80 && wasm-pack test --node && wasm-pack build --target web --release",
         "re-install-deps": "cargo clean && cargo build",
         "prepare": "husky || exit 0"
     },

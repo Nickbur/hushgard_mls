@@ -31,3 +31,6 @@ lto = true
 # work offline/air-gapped. Re-enable in CI where binaryen is available for size.
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
