@@ -1,11 +1,13 @@
 [package]
-name = "bastion_mls"
-version = "0.1.0"
+name = "hushgard-mls"
+version = "1.0.0"
 edition = "2021"
-description = "OpenMLS (RFC 9420) wrapped as WASM for Bastion high_security chats (H1-H9)"
-license = "LicenseRef-Burakov-Source-1.0"
+description = "OpenMLS (RFC 9420) wrapped as WASM for Hushgard high_security chats (H1-H9)"
+license = "AGPL-3.0-only"
+repository = "https://github.com/Nickbur/hushgard_mls"
 
 [lib]
+name = "hushgard_mls"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

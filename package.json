@@ -1,13 +1,13 @@
 {
-    "name": "bastion_mls",
+    "name": "hushgard_mls",
     "private": true,
     "version": "1.0.0",
     "type": "module",
-    "description": "Command list for the bastion_mls Rust crate (OpenMLS compiled to WebAssembly) — a convenience wrapper around cargo and wasm-pack.",
-    "license": "LicenseRef-Burakov-Source-1.0",
+    "description": "Command list for the hushgard-mls Rust crate (OpenMLS compiled to WebAssembly, published as @nickbur/hushgard-mls) — a convenience wrapper around cargo and wasm-pack.",
+    "license": "AGPL-3.0-only",
     "scripts": {
         "fix": "cargo fmt --all && cargo clippy --fix --allow-dirty --allow-staged --all-targets",
-        "build": "cargo clippy --all-targets -- -D warnings && cargo llvm-cov --release --summary-only --fail-under-lines 80 --fail-under-functions 80 --fail-under-regions 80 && wasm-pack test --node && wasm-pack build --target web --release",
+        "build": "cargo clippy --all-targets -- -D warnings && cargo llvm-cov --release --summary-only --fail-under-lines 80 --fail-under-functions 80 --fail-under-regions 80 && wasm-pack test --node && wasm-pack build --target web --release --scope nickbur",
         "re-install-deps": "cargo clean && cargo build",
         "prepare": "husky || exit 0"
     },

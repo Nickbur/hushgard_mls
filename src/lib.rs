@@ -1,4 +1,4 @@
-//! Bastion high_security MLS core (RFC 9420 via OpenMLS), ciphersuite FIPS P-256
+//! Hushgard high_security MLS core (RFC 9420 via OpenMLS), ciphersuite FIPS P-256
 //! (H1–H3). We drive a vetted MLS implementation — never hand-roll MLS (H2).
 //!
 //! The `#[wasm_bindgen]` `MlsClient` holds an OpenMLS provider whose storage is
@@ -20,7 +20,7 @@ use wasm_bindgen::prelude::*;
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256;
 
 /// Exporter label of the call-media key (domain separation from any other exported secret).
-const CALL_SECRET_LABEL: &str = "bastion-call-e2ee-v1";
+const CALL_SECRET_LABEL: &str = "hushgard-call-e2ee-v1";
 /// Call-media key length in bytes.
 const CALL_SECRET_LEN: usize = 32;
 

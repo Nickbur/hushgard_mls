@@ -1,7 +1,7 @@
 //! JsError paths: `JsError` panics off-wasm, so these run under `wasm-pack test --node`.
 #![cfg(target_arch = "wasm32")]
 
-use bastion_mls::*;
+use hushgard_mls::*;
 use wasm_bindgen_test::*;
 
 const GARBAGE: [u8; 5] = [0xde, 0xad, 0xbe, 0xef, 0x01];
