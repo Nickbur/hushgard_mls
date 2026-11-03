@@ -40,6 +40,12 @@ fn err<E: std::fmt::Debug>(e: E) -> JsError {
     JsError::new(&format!("{e:?}"))
 }
 
+/// An MLS epoch (u64) as a JS number. Exact up to 2^53 — never reached in practice — where a
+/// u32 cast would silently wrap at 2^32 on a value the DS and calls order by.
+fn epoch_number(epoch: u64) -> f64 {
+    epoch as f64
+}
+
 /// One group member for `group_members` (JSON): leaf `index` + X.509 `cert` (base64,
 /// empty for Basic credentials). The client maps a user (cert CN) to a leaf index.
 #[derive(serde::Serialize)]
@@ -329,8 +335,8 @@ impl MlsClient {
     }
 
     /// Current MLS epoch of a group (for the DS one-Commit-per-epoch check).
-    pub fn group_epoch(&self, group_id: &[u8]) -> Result<u32, JsError> {
-        Ok(self.load_group(group_id)?.epoch().as_u64() as u32)
+    pub fn group_epoch(&self, group_id: &[u8]) -> Result<f64, JsError> {
+        Ok(epoch_number(self.load_group(group_id)?.epoch().as_u64()))
     }
 
     /// The call-media E2EE key of a high_security group: a 32-byte MLS exporter secret
@@ -477,6 +483,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn epoch_number_keeps_epochs_past_u32() {
+        assert_eq!(epoch_number(0), 0.0);
+        // A u32 cast wrapped this to 5.
+        assert_eq!(epoch_number(u64::from(u32::MAX) + 6), 4_294_967_301.0);
+        assert_eq!(epoch_number(1 << 53), 9_007_199_254_740_992.0);
+    }
+
+    #[test]
     fn x509_credential_lifecycle() {
         // X.509 credentials (H5) carry the enrolled cert chain (opaque to MLS here).
         let mut alice = MlsClient::new(None).unwrap();
@@ -508,7 +522,7 @@ mod tests {
         let mut alice = MlsClient::new(None).unwrap();
         let alice_pub = alice.create_identity("alice").unwrap();
         let gid = alice.create_group(None).unwrap();
-        assert_eq!(alice.group_epoch(&gid).unwrap(), 0);
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 0.0);
 
         let mut bob = MlsClient::new(None).unwrap();
         bob.create_identity("bob").unwrap();
@@ -678,7 +692,7 @@ mod tests {
         let (alice, gid) = alice_with_group(Some(b"chat-42"));
         assert_eq!(gid, b"chat-42");
         assert!(alice.has_group(b"chat-42"));
-        assert_eq!(alice.group_epoch(b"chat-42").unwrap(), 0);
+        assert_eq!(alice.group_epoch(b"chat-42").unwrap(), 0.0);
         // A generated id differs from the pinned one and is non-empty.
         let (_other, generated) = alice_with_group(None);
         assert!(!generated.is_empty());
@@ -747,7 +761,7 @@ mod tests {
 
         // DS rejected the commit: drop it; the epoch and roster are unchanged.
         alice.clear_commit(&gid).unwrap();
-        assert_eq!(alice.group_epoch(&gid).unwrap(), 0);
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 0.0);
         let members: Vec<serde_json::Value> =
             serde_json::from_str(&alice.group_members(&gid).unwrap()).unwrap();
         assert_eq!(members.len(), 1);
@@ -756,7 +770,7 @@ mod tests {
         let (_carol, carol_kp) = bob_key_package("carol", None);
         alice.add_member(&gid, &carol_kp).unwrap();
         alice.merge_commit(&gid).unwrap();
-        assert_eq!(alice.group_epoch(&gid).unwrap(), 1);
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 1.0);
         let after: Vec<serde_json::Value> =
             serde_json::from_str(&alice.group_members(&gid).unwrap()).unwrap();
         assert_eq!(after.len(), 2);
@@ -794,7 +808,7 @@ mod tests {
         let decoded = bob.process(&gid, &add2.commit()).unwrap();
         assert_eq!(decoded.kind(), "commit");
         assert!(decoded.content().is_empty());
-        assert_eq!(bob.group_epoch(&gid).unwrap(), 2);
+        assert_eq!(bob.group_epoch(&gid).unwrap(), 2.0);
         assert_eq!(bob.group_epoch(&gid).unwrap(), alice.group_epoch(&gid).unwrap());
     }
 

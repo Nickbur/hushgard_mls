@@ -16,7 +16,7 @@ fn client_with_identity() -> MlsClient {
 fn happy_path_group_epoch_is_zero() {
     let mut c = client_with_identity();
     let gid = c.create_group(None).ok().expect("group");
-    assert_eq!(c.group_epoch(&gid).ok().expect("epoch"), 0);
+    assert_eq!(c.group_epoch(&gid).ok().expect("epoch"), 0.0);
 }
 
 #[wasm_bindgen_test]
