@@ -1,6 +1,3 @@
 {
-    "recommendations": [
-        "rust-lang.rust-analyzer",
-        "editorconfig.editorconfig"
-    ]
+    "recommendations": ["rust-lang.rust-analyzer", "editorconfig.editorconfig"]
 }

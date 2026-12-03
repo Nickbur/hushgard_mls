@@ -95,18 +95,31 @@ impl Provider {
             // threaded wasm, but a panic would abort the whole client).
             let mut map = storage.values.write().unwrap_or_else(|e| e.into_inner());
             for (k, v) in ser {
-                let kb = b64.decode(&k).map_err(|e| format!("mls state: bad key base64: {e:?}"))?;
-                let vb = b64.decode(&v).map_err(|e| format!("mls state: bad value base64: {e:?}"))?;
+                let kb = b64
+                    .decode(&k)
+                    .map_err(|e| format!("mls state: bad key base64: {e:?}"))?;
+                let vb = b64
+                    .decode(&v)
+                    .map_err(|e| format!("mls state: bad value base64: {e:?}"))?;
                 map.insert(kb, vb);
             }
         }
-        Ok(Self { crypto: RustCrypto::default(), storage })
+        Ok(Self {
+            crypto: RustCrypto::default(),
+            storage,
+        })
     }
     fn export(&self) -> Result<Vec<u8>, String> {
         let b64 = base64::engine::general_purpose::STANDARD;
-        let map = self.storage.values.read().unwrap_or_else(|e| e.into_inner()); // MLS-6
-        let ser: std::collections::HashMap<String, String> =
-            map.iter().map(|(k, v)| (b64.encode(k), b64.encode(v))).collect();
+        let map = self
+            .storage
+            .values
+            .read()
+            .unwrap_or_else(|e| e.into_inner()); // MLS-6
+        let ser: std::collections::HashMap<String, String> = map
+            .iter()
+            .map(|(k, v)| (b64.encode(k), b64.encode(v)))
+            .collect();
         // MLS-5: propagate a serialize failure instead of emitting an EMPTY buffer, which would
         // otherwise overwrite good persisted state with nothing on the next persist().
         serde_json::to_vec(&ser).map_err(|e| format!("mls state: serialize failed: {e:?}"))
@@ -262,7 +275,11 @@ impl MlsClient {
     /// Rotates keys (post-compromise security): the removed leaves cannot read future
     /// messages. Pass every leaf index of a user to remove all their devices (H8) in
     /// one atomic epoch bump.
-    pub fn remove_members(&mut self, group_id: &[u8], indices: Vec<u32>) -> Result<Vec<u8>, JsError> {
+    pub fn remove_members(
+        &mut self,
+        group_id: &[u8],
+        indices: Vec<u32>,
+    ) -> Result<Vec<u8>, JsError> {
         let leaves: Vec<LeafNodeIndex> = indices.into_iter().map(LeafNodeIndex::new).collect();
         let mut group = self.load_group(group_id)?;
         let (commit, _welcome, _gi) = group
@@ -274,7 +291,9 @@ impl MlsClient {
     }
 
     fn signer(&self) -> Result<&SignatureKeyPair, JsError> {
-        self.signer.as_ref().ok_or_else(|| JsError::new("no identity"))
+        self.signer
+            .as_ref()
+            .ok_or_else(|| JsError::new("no identity"))
     }
     fn cwk(&self) -> Result<CredentialWithKey, JsError> {
         self.cwk.clone().ok_or_else(|| JsError::new("no identity"))
@@ -375,7 +394,11 @@ impl MlsClient {
     }
 
     /// Add a member by their published KeyPackage → Commit + Welcome (+ ratchet tree).
-    pub fn add_member(&mut self, group_id: &[u8], key_package: &[u8]) -> Result<AddResult, JsError> {
+    pub fn add_member(
+        &mut self,
+        group_id: &[u8],
+        key_package: &[u8],
+    ) -> Result<AddResult, JsError> {
         let mut group = self.load_group(group_id)?;
         let kp_in = KeyPackageIn::tls_deserialize_exact(key_package).map_err(err)?;
         let kp = kp_in
@@ -415,7 +438,9 @@ impl MlsClient {
     /// process the winning Commit that arrives via the DS instead (two-phase step 2, reject).
     pub fn clear_commit(&mut self, group_id: &[u8]) -> Result<(), JsError> {
         let mut group = self.load_group(group_id)?;
-        group.clear_pending_commit(self.provider.storage()).map_err(err)
+        group
+            .clear_pending_commit(self.provider.storage())
+            .map_err(err)
     }
 
     /// Join a group from a Welcome (+ the group's ratchet tree). Returns group id.
@@ -451,7 +476,9 @@ impl MlsClient {
         let mut group = self.load_group(group_id)?;
         let msg_in = MlsMessageIn::tls_deserialize_exact(message).map_err(err)?;
         let protocol = msg_in.try_into_protocol_message().map_err(err)?;
-        let processed = group.process_message(&self.provider, protocol).map_err(err)?;
+        let processed = group
+            .process_message(&self.provider, protocol)
+            .map_err(err)?;
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app) => Ok(Decoded {
                 kind: "application".into(),
@@ -740,7 +767,10 @@ mod tests {
             .map(|m| m["cert"].as_str().unwrap().to_string())
             .collect();
         certs.sort();
-        let mut expected = vec![b64.encode(b"cert-chain-alice"), b64.encode(b"cert-chain-bob")];
+        let mut expected = vec![
+            b64.encode(b"cert-chain-alice"),
+            b64.encode(b"cert-chain-bob"),
+        ];
         expected.sort();
         assert_eq!(certs, expected);
 
@@ -809,7 +839,10 @@ mod tests {
         assert_eq!(decoded.kind(), "commit");
         assert!(decoded.content().is_empty());
         assert_eq!(bob.group_epoch(&gid).unwrap(), 2.0);
-        assert_eq!(bob.group_epoch(&gid).unwrap(), alice.group_epoch(&gid).unwrap());
+        assert_eq!(
+            bob.group_epoch(&gid).unwrap(),
+            alice.group_epoch(&gid).unwrap()
+        );
     }
 
     #[test]

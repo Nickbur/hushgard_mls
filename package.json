@@ -6,13 +6,19 @@
     "description": "Command list for the hushgard-mls Rust crate (OpenMLS compiled to WebAssembly, published as @nickbur/hushgard-mls) — a convenience wrapper around cargo and wasm-pack.",
     "license": "AGPL-3.0-only",
     "scripts": {
-        "fix": "cargo fmt --all && cargo clippy --fix --allow-dirty --allow-staged --all-targets",
-        "build": "cargo clippy --all-targets -- -D warnings && cargo llvm-cov --release --summary-only --fail-under-lines 80 --fail-under-functions 80 --fail-under-regions 80 && wasm-pack test --node && wasm-pack build --target web --release --scope nickbur",
+        "fix": "prettier --write --log-level warn . && cargo fmt --all && cargo clippy --fix --allow-dirty --allow-staged --all-targets",
+        "build": "prettier --check . && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo llvm-cov --release --summary-only --fail-under-lines 80 --fail-under-functions 80 --fail-under-regions 80 && wasm-pack test --node && wasm-pack build --target web --release --scope nickbur",
         "re-install-deps": "cargo clean && cargo build",
         "prepare": "husky || exit 0"
     },
     "devDependencies": {
-        "husky": "9.1.7"
+        "husky": "9.1.7",
+        "lint-staged": "17.6.0",
+        "prettier": "3.9.9"
+    },
+    "lint-staged": {
+        "*.rs": "rustfmt --edition 2021",
+        "*": "prettier --write --ignore-unknown"
     },
     "engines": {
         "node": ">=24.16.0"
