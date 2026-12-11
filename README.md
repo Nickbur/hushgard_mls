@@ -16,11 +16,11 @@ use it directly: it works quietly inside the Hushgard app whenever someone opens
 chat. The rest of Hushgard's cryptography lives next door, in
 [hushgard_crypto](https://github.com/Nickbur/hushgard_crypto).
 
-# hushgard_mls
+## What's inside
 
-OpenMLS (RFC 9420) wrapped as WebAssembly for Hushgard's **high_security** chat type
-(§B5 / H1–H9). Ciphersuite = **FIPS P-256** (`MLS_128_DHKEMP256_AES128GCM_SHA256_P256`, H3).
-We drive a vetted MLS implementation — **never hand-roll MLS** (H2).
+OpenMLS (RFC 9420) compiled to WebAssembly for Hushgard's high-security chat type. Ciphersuite:
+FIPS P-256 (`MLS_128_DHKEMP256_AES128GCM_SHA256_P256`). The crate drives a vetted MLS
+implementation; MLS itself is never written by hand here.
 
 ## Build
 
@@ -30,8 +30,8 @@ cargo install wasm-pack --locked      # once
 wasm-pack build --target web --release --scope nickbur
 ```
 
-Output lands in `pkg/` — the npm package `@nickbur/hushgard-mls` (`hushgard_mls_bg.wasm` + JS glue
-+ `.d.ts`). `wasm-opt` is disabled (binaryen is fetched from GitHub at build time); re-enable it in
+Output lands in `pkg/`: the npm package `@nickbur/hushgard-mls` (`hushgard_mls_bg.wasm`, the JS
+glue and `.d.ts`). `wasm-opt` is disabled (binaryen is fetched from GitHub at build time); re-enable it in
 CI where binaryen is available for a smaller binary.
 
 Native crypto logic is validated with `cargo test`.
@@ -42,6 +42,5 @@ Until the package is published to npm, `@nickbur/hushgard-crypto` and the Hushga
 ## License, contributions, security
 
 - License: [GNU AGPL-3.0-only](LICENSE).
-- Contributions are welcome under the [Contributor License Agreement](CLA.md) — see
-  [CONTRIBUTING.md](CONTRIBUTING.md).
-- Found a vulnerability? Report it privately as described in [SECURITY.md](SECURITY.md).
+- Contributions: [CONTRIBUTING.md](CONTRIBUTING.md) under the [Contributor License Agreement](CLA.md).
+- Vulnerabilities: report them privately as described in [SECURITY.md](SECURITY.md).
