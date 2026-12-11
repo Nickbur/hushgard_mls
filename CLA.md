@@ -1,14 +1,13 @@
-# Hushgard — Contributor License Agreement (CLA) v1.0
+# Hushgard Contributor License Agreement (CLA) v1.0
 
-Thank you for your interest in contributing to **Hushgard** and related projects
-maintained by **Mykola Burakov**.
+Hushgard's cryptographic libraries are open source under the GNU AGPL-3.0. Their
+author, **Mykola Burakov**, also builds the Hushgard apps, server software and
+services, which are closed source.
 
-Hushgard's cryptographic libraries are open source under the GNU AGPL-3.0, and
-contributions to them are welcome. To clarify the intellectual property rights
-granted with contributions from any person or entity, Mykola Burakov requires a
-Contributor License Agreement (CLA) to be signed by each contributor. This
-agreement is for your protection as well as the protection of the project and
-its users.
+To make clear which rights come with a contribution from any person or entity,
+Mykola Burakov requires every contributor to sign this Contributor License
+Agreement (CLA). It protects you as the author as well as the project and its
+users.
 
 By signing this CLA, you accept and agree to the following terms for your
 present and future contributions submitted to Mykola Burakov.
@@ -151,7 +150,7 @@ recorded.
 
 ### For Corporate Contributors
 
-If You are contributing on behalf of a company or organization, please contact
+If You are contributing on behalf of a company or organization, contact
 support@burakov.net to arrange a corporate CLA.
 
 ---

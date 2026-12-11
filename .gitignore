@@ -1,9 +1,12 @@
 /target
 .DS_Store
 
-# npm (package.json is a command list only — never commit its lockfile or deps)
+# npm (package.json is a command list only: never commit its lockfile or deps)
 node_modules/
 package-lock.json
+
+# Vitest coverage of the build-time scripts
+coverage/
 
 # Editor: only the shared settings are versioned
 .vscode/*

@@ -1,5 +1,5 @@
 //! Hushgard high_security MLS core (RFC 9420 via OpenMLS), ciphersuite FIPS P-256
-//! (H1–H3). We drive a vetted MLS implementation — never hand-roll MLS (H2).
+//! (H1-H3). We drive a vetted MLS implementation, never hand-roll MLS (H2).
 //!
 //! The `#[wasm_bindgen]` `MlsClient` holds an OpenMLS provider whose storage is
 //! serializable (`export_state`/restore), so the client persists group state
@@ -40,7 +40,7 @@ fn err<E: std::fmt::Debug>(e: E) -> JsError {
     JsError::new(&format!("{e:?}"))
 }
 
-/// An MLS epoch (u64) as a JS number. Exact up to 2^53 — never reached in practice — where a
+/// An MLS epoch (u64) as a JS number. Exact up to 2^53, never reached in practice, where a
 /// u32 cast would silently wrap at 2^32 on a value the DS and calls order by.
 fn epoch_number(epoch: u64) -> f64 {
     epoch as f64
@@ -54,7 +54,7 @@ struct MemberInfo {
     cert: String,
 }
 
-/// Our own provider so we control the (serializable) storage — OpenMlsRustCrypto's
+/// Our own provider so we control the (serializable) storage, OpenMlsRustCrypto's
 /// storage field is private and it has no "from existing storage" constructor.
 #[derive(Default)]
 struct Provider {
@@ -80,7 +80,7 @@ impl OpenMlsProvider for Provider {
 impl Provider {
     // MemoryStorage.values is a public HashMap<Vec<u8>,Vec<u8>>; we serialize it as
     // a base64-keyed JSON map (the crate's own file-persistence uses the same shape,
-    // but that path is fs-based — not usable in wasm).
+    // but that path is fs-based, not usable in wasm).
     fn from_state(bytes: &[u8]) -> Result<Self, String> {
         let storage = MemoryStorage::default();
         if !bytes.is_empty() {
@@ -225,7 +225,7 @@ impl MlsClient {
         Ok(())
     }
 
-    /// Swap the identity's credential to the enrolled X.509 cert chain (H5) —
+    /// Swap the identity's credential to the enrolled X.509 cert chain (H5):
     /// keeps the same P-256 signer. Call after enrolling with the central PKI.
     /// The chain bytes are opaque to MLS; peers validate them against the root CA
     /// (see `member_certificates`).
@@ -239,7 +239,7 @@ impl MlsClient {
     }
 
     /// The X.509 credential (cert chain, base64) of every member of a group, for
-    /// client-side chain validation against the network root CA (H5–H7).
+    /// client-side chain validation against the network root CA (H5-H7).
     pub fn member_certificates(&self, group_id: &[u8]) -> Result<Vec<String>, JsError> {
         use base64::engine::general_purpose::STANDARD;
         let group = self.load_group(group_id)?;
@@ -252,7 +252,7 @@ impl MlsClient {
         Ok(out)
     }
 
-    /// Members as JSON `[{ "index", "cert"(base64) }]` — the client maps a user (by
+    /// Members as JSON `[{ "index", "cert"(base64) }]`, the client maps a user (by
     /// cert CN) to a leaf index for removal. Each device is its own leaf (H8).
     pub fn group_members(&self, group_id: &[u8]) -> Result<String, JsError> {
         use base64::engine::general_purpose::STANDARD;
@@ -271,7 +271,7 @@ impl MlsClient {
         serde_json::to_string(&members).map_err(err)
     }
 
-    /// Remove one or more leaves by index → a single Commit (fan out via the DS).
+    /// Remove one or more leaves by index -> a single Commit (fan out via the DS).
     /// Rotates keys (post-compromise security): the removed leaves cannot read future
     /// messages. Pass every leaf index of a user to remove all their devices (H8) in
     /// one atomic epoch bump.
@@ -285,7 +285,7 @@ impl MlsClient {
         let (commit, _welcome, _gi) = group
             .remove_members(&self.provider, self.signer()?, &leaves)
             .map_err(err)?;
-        // Two-phase (DS-safe): stage only — caller submits the Commit, then merge_commit
+        // Two-phase (DS-safe): stage only, caller submits the Commit, then merge_commit
         // on accept / clear_commit on epoch conflict (see add_member).
         commit.tls_serialize_detached().map_err(err)
     }
@@ -300,8 +300,8 @@ impl MlsClient {
     }
 
     /// MLS-3: `KeyPackageIn::validate` only checks a KeyPackage's self-signature, NOT that its
-    /// credential is CA-issued. In a CA-backed group — one where THIS client is enrolled with an
-    /// X.509 credential — a Basic (unverifiable) member could be minted by a malicious node for a
+    /// credential is CA-issued. In a CA-backed group, one where THIS client is enrolled with an
+    /// X.509 credential, a Basic (unverifiable) member could be minted by a malicious node for a
     /// victim's userId and added, shown merely "unverified". So once a CA is in play, refuse any
     /// member whose leaf credential isn't X.509. A dev / unenrolled client (still Basic itself) has
     /// no CA, so Basic members are still permitted there. Returns `String` (not `JsError`, which
@@ -393,7 +393,7 @@ impl MlsClient {
             .ok_or_else(|| JsError::new("group not found"))
     }
 
-    /// Add a member by their published KeyPackage → Commit + Welcome (+ ratchet tree).
+    /// Add a member by their published KeyPackage: Commit + Welcome (+ ratchet tree).
     pub fn add_member(
         &mut self,
         group_id: &[u8],
@@ -409,7 +409,7 @@ impl MlsClient {
         let (commit, welcome, _gi) = group
             .add_members(&self.provider, self.signer()?, &[kp])
             .map_err(err)?;
-        // Two-phase (DS-safe): DON'T merge yet — the Delivery Service enforces one
+        // Two-phase (DS-safe): DON'T merge yet, the Delivery Service enforces one
         // Commit per epoch, so the caller submits `commit` first and only then calls
         // `merge_commit` (on accept) or `clear_commit` (on epoch conflict). Merging
         // eagerly would diverge our state from the group if another member's Commit won.
@@ -490,7 +490,7 @@ impl MlsClient {
             }
             // MLS-7: the app's DS protocol only ever exchanges application messages + self-contained
             // Commits (add_member/remove_members). A bare Proposal / external-join proposal (or any
-            // other content) is unexpected and was previously swallowed as "other" — reject it loudly
+            // other content) is unexpected and was previously swallowed as "other", reject it loudly
             // so a misbehaving or incompatible peer is surfaced instead of silently dropped.
             _ => Err(JsError::new(
                 "unexpected MLS message (protocol carries application messages + full commits only)",
@@ -555,7 +555,7 @@ mod tests {
         bob.create_identity("bob").unwrap();
         let bob_kp = bob.create_key_package().unwrap();
 
-        // Alice adds Bob → Commit + Welcome, then accepts (two-phase) + exports the tree.
+        // Alice adds Bob: Commit + Welcome, then accepts (two-phase) + exports the tree.
         let add = alice.add_member(&gid, &bob_kp).unwrap();
         alice.merge_commit(&gid).unwrap();
         let tree = alice.export_tree(&gid).unwrap();
@@ -570,7 +570,7 @@ mod tests {
         let bob_gid = bob.join(&add.welcome, &tree).unwrap();
         assert_eq!(bob_gid, gid);
 
-        // Alice2 (reloaded) → Bob application message decrypts.
+        // Alice2 (reloaded): Bob application message decrypts.
         let ct = alice2.encrypt(&gid, b"hello from reloaded alice").unwrap();
         let decoded = bob.process(&bob_gid, &ct).unwrap();
         assert_eq!(decoded.kind(), "application");
@@ -602,7 +602,7 @@ mod tests {
             .max()
             .unwrap() as u32;
 
-        // Remove Bob → a non-empty Commit; accept it (two-phase) → roster drops to 1.
+        // Remove Bob: a non-empty Commit; accept it (two-phase), roster drops to 1.
         let commit = alice.remove_members(&gid, vec![bob_index]).unwrap();
         assert!(!commit.is_empty());
         alice.merge_commit(&gid).unwrap();
@@ -620,7 +620,7 @@ mod tests {
         // MLS-2: a corrupt blob must ERROR (so the constructor propagates it and the caller
         // re-provisions), not silently start on a half-loaded store. Tested at the Provider layer,
         // which returns Result<_, String>: the public constructor wraps this in a JsError, whose
-        // construction panics off-wasm — so the Err path can only be exercised natively here.
+        // construction panics off-wasm, so the Err path can only be exercised natively here.
         assert!(Provider::from_state(b"not json").is_err()); // non-JSON top level
         assert!(Provider::from_state(br#"{"a":"@@@"}"#).is_err()); // valid map, non-base64 value
         assert!(Provider::from_state(b"").is_ok()); // empty = fresh client, not an error
@@ -645,7 +645,7 @@ mod tests {
         alice.set_certificate(b"cert-chain-alice").unwrap();
         assert!(alice.require_verifiable_member(&validate(&alice)).is_err());
 
-        // Dev path: an unenrolled (Basic) admin has no CA → Basic members are still allowed.
+        // Dev path: an unenrolled (Basic) admin has no CA, Basic members are still allowed.
         let mut dev = MlsClient::new(None).unwrap();
         dev.create_identity("dev").unwrap();
         assert!(dev.require_verifiable_member(&validate(&dev)).is_ok());
@@ -667,7 +667,7 @@ mod tests {
         let tree = alice.export_tree(&gid).unwrap();
         bob.join(&add.welcome, &tree).unwrap();
 
-        // Same epoch + same call → both members derive the identical 32-byte key.
+        // Same epoch + same call, both members derive the identical 32-byte key.
         let a1 = alice.call_secret(&gid, b"call-1").unwrap();
         let b1 = bob.call_secret(&gid, b"call-1").unwrap();
         assert_eq!(a1.len(), 32);
@@ -675,7 +675,7 @@ mod tests {
         // Another call in the same epoch gets a different key.
         assert_ne!(a1, alice.call_secret(&gid, b"call-2").unwrap());
 
-        // A Commit (here: Carol joins) moves the group to a new epoch → a different key.
+        // A Commit (here: Carol joins) moves the group to a new epoch and a different key.
         let mut carol = MlsClient::new(None).unwrap();
         carol.create_identity("carol").unwrap();
         let carol_kp = carol.create_key_package().unwrap();

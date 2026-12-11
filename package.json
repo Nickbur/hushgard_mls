@@ -3,18 +3,21 @@
     "private": true,
     "version": "1.0.0",
     "type": "module",
-    "description": "Command list for the hushgard-mls Rust crate (OpenMLS compiled to WebAssembly, published as @nickbur/hushgard-mls) — a convenience wrapper around cargo and wasm-pack.",
+    "description": "Command list for the hushgard-mls Rust crate (OpenMLS compiled to WebAssembly, published as @nickbur/hushgard-mls): cargo, wasm-pack and the Node tools that check formatting and copy.",
     "license": "AGPL-3.0-only",
     "scripts": {
         "fix": "prettier --write --log-level warn . && cargo fmt --all && cargo clippy --fix --allow-dirty --allow-staged --all-targets",
-        "build": "prettier --check . && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo llvm-cov --release --summary-only --fail-under-lines 80 --fail-under-functions 80 --fail-under-regions 80 && wasm-pack test --node && wasm-pack build --target web --release --scope nickbur",
+        "build": "prettier --check . && node scripts/unslop-check.mjs && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && vitest run && cargo llvm-cov --release --summary-only --fail-under-lines 80 --fail-under-functions 80 --fail-under-regions 80 && wasm-pack test --node && wasm-pack build --target web --release --scope nickbur",
         "re-install-deps": "cargo clean && cargo build",
         "prepare": "husky || exit 0"
     },
     "devDependencies": {
+        "@vitest/coverage-v8": "5.0.3",
         "husky": "9.1.7",
         "lint-staged": "17.6.0",
-        "prettier": "3.9.9"
+        "prettier": "3.9.9",
+        "vite": "8.3.2",
+        "vitest": "5.0.3"
     },
     "lint-staged": {
         "*.rs": "rustfmt --edition 2021",
