@@ -1,0 +1,97 @@
+# A tag `vX.Y.Z` publishes @nickbur/hushgard-mls (the wasm-pack output in pkg/)
+# to npm with provenance. The tag must match Cargo.toml and package.json.
+#
+# The build job runs third-party build tools and gets no secrets. Only the
+# publish job holds NPM_TOKEN (`release` environment) and may request the OIDC
+# token that provenance is signed with; it installs no dependencies.
+name: Release
+
+on:
+    push:
+        tags: ['v*']
+
+permissions:
+    contents: read
+
+env:
+    RUST_VERSION: 1.100.1
+    WASM_PACK_VERSION: 0.15.1
+    CARGO_LLVM_COV_VERSION: 0.9.2
+
+jobs:
+    build:
+        name: Build and pack
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+
+            - name: The tag matches Cargo.toml and package.json
+              run: |
+                  crate=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+                  node=$(node -p "require('./package.json').version")
+                  if [ "v$crate" != "$GITHUB_REF_NAME" ] || [ "v$node" != "$GITHUB_REF_NAME" ]; then
+                      echo "FAIL: tag $GITHUB_REF_NAME, Cargo.toml $crate, package.json $node"
+                      exit 1
+                  fi
+
+            - name: Rust
+              run: |
+                  rustup toolchain install "$RUST_VERSION" --profile minimal \
+                      --component clippy,rustfmt,llvm-tools-preview --target wasm32-unknown-unknown
+                  rustup default "$RUST_VERSION"
+
+            - uses: Swatinem/rust-cache@v2
+
+            - name: wasm-pack and cargo-llvm-cov
+              run: |
+                  cargo install wasm-pack --version "$WASM_PACK_VERSION" --locked
+                  cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION" --locked
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            # No lockfile in the repository, so `npm install`, never `npm ci`.
+            - name: Node tools
+              run: npm install
+
+            # Ends with the wasm-pack build that fills pkg/.
+            - name: Build
+              run: npm run build
+
+            - name: Pack
+              run: |
+                  mkdir -p "$RUNNER_TEMP/package"
+                  npm pack ./pkg --pack-destination "$RUNNER_TEMP/package"
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: package
+                  path: ${{ runner.temp }}/package/*.tgz
+                  if-no-files-found: error
+
+    publish:
+        name: Publish to npm
+        needs: build
+        runs-on: ubuntu-latest
+        environment: release
+        permissions:
+            contents: read
+            id-token: write
+        steps:
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+                  registry-url: https://registry.npmjs.org
+
+            - uses: actions/download-artifact@v8
+              with:
+                  name: package
+                  path: package
+
+            - name: Publish
+              env:
+                  NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+              run: npm publish ./package/*.tgz --provenance --access public

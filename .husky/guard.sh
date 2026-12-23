@@ -1,6 +1,6 @@
 #!/bin/sh
-# Pre-commit garbage guard — rejects staged files that are almost always accidents:
-#   1. stray names from a mistyped shell command ("{", "({", "console.log('x'" …)
+# Pre-commit garbage guard. It rejects staged files that are almost always accidents:
+#   1. stray names from a mistyped shell command ("{", "({", "console.log('x'", ...)
 #   2. new empty files without an extension (e.g. "id"); .gitkeep and friends are fine
 #   3. files over 2 MB, unless listed (one glob per line) in large-files.txt next to this script
 #   4. unresolved merge-conflict markers
@@ -43,7 +43,7 @@ problems=$(
                         case "$path" in ($pattern) allowed=1 ;; esac
                     done <"$allow"
                 fi
-                [ "$allowed" = 1 ] || echo "file over 2 MB: $path ($size bytes) — list it in $allow if intended"
+                [ "$allowed" = 1 ] || echo "file over 2 MB: $path ($size bytes); list it in $allow if intended"
             fi
         done
     # Only added lines count, so committing a resolution that removes markers passes.
