@@ -1,4 +1,4 @@
-# Generated / vendored — never formatted (Prettier also skips everything in .gitignore)
+# Generated / vendored: never formatted (Prettier also skips everything in .gitignore)
 node_modules/
 dist/
 build/
@@ -12,7 +12,7 @@ package-lock.json
 *.min.js
 *.min.css
 
-# Markdown is re-indented separately — Prettier would re-align every table
+# Markdown is re-indented separately: Prettier would re-align every table
 *.md
 *.mdx
 

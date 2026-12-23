@@ -1,5 +1,5 @@
-//! Hushgard high_security MLS core (RFC 9420 via OpenMLS), ciphersuite FIPS P-256
-//! (H1-H3). We drive a vetted MLS implementation, never hand-roll MLS (H2).
+//! Hushgard high_security MLS core (RFC 9420 via OpenMLS), hybrid post-quantum ciphersuite
+//! MLKEM768P256 with P-256 signatures (H1-H3, Hushgard Crypto v2 §8). We drive a vetted MLS implementation, never hand-roll MLS (H2).
 //!
 //! The `#[wasm_bindgen]` `MlsClient` holds an OpenMLS provider whose storage is
 //! serializable (`export_state`/restore), so the client persists group state
@@ -7,22 +7,38 @@
 //! swapped to a CA-issued X.509 credential via `set_certificate` once the client
 //! enrolls with the central PKI (H5); capabilities advertise both. Group state is the
 //! source of truth in the provider storage; each op loads the group, mutates, persists.
+//!
+//! A staged Commit is kept there too (OpenMLS's part of it, plus the sent bytes here), so a client that stopped
+//! between sending it and merging it finishes the job after a restart: see `pending_commit`.
 
 use base64::Engine as _;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::{MemoryStorage, RustCrypto};
+use openmls_libcrux_crypto::CryptoProvider;
+use openmls_memory_storage::MemoryStorage;
 use openmls_traits::OpenMlsProvider;
 use wasm_bindgen::prelude::*;
 
-/// FIPS P-256 ciphersuite (H3).
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256;
+/// Hybrid post-quantum key exchange (ML-KEM-768 + P-256, draft-ietf-mls-pq-ciphersuites) with
+/// AES-128-GCM, SHA-256 and ECDSA P-256 signatures: the FIPS choices of H3 and the X.509 P-256 PKI
+/// stay, only the KEM becomes hybrid, so ciphertext recorded today resists a future quantum computer.
+const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768P256_AES128GCM_SHA256_P256;
+
+/// Epochs whose message keys a group keeps after moving on. Every membership change and every weekly certificate
+/// renewal is a new epoch, and a message sent just before one and delivered just after would otherwise never open.
+/// Three keeps that window small: a device that leaks its state exposes at most these past epochs.
+const PAST_EPOCHS: usize = 3;
 
 /// Exporter label of the call-media key (domain separation from any other exported secret).
 const CALL_SECRET_LABEL: &str = "hushgard-call-e2ee-v1";
 /// Call-media key length in bytes.
 const CALL_SECRET_LEN: usize = 32;
+
+/// Our own records in the provider storage, under prefixes no OpenMLS key starts with, so `export_state` carries
+/// them together with the groups they belong to.
+const STAGED_PREFIX: &[u8] = b"hushgard/staged/";
+const WELCOMES_PREFIX: &[u8] = b"hushgard/welcomes/";
 
 /// Advertise support for BOTH Basic and X.509 credentials (H5) + our ciphersuite,
 /// so members with X.509 certs can be added.
@@ -36,6 +52,12 @@ fn caps() -> Capabilities {
     )
 }
 
+/// An error as text, for the inner layers that return `String` (a `JsError` panics off-wasm, so those layers are the
+/// ones native tests reach). One function rather than a closure per call keeps every error path counted once.
+fn text<E: std::fmt::Debug>(e: E) -> String {
+    format!("{e:?}")
+}
+
 fn err<E: std::fmt::Debug>(e: E) -> JsError {
     JsError::new(&format!("{e:?}"))
 }
@@ -46,38 +68,135 @@ fn epoch_number(epoch: u64) -> f64 {
     epoch as f64
 }
 
-/// One group member for `group_members` (JSON): leaf `index` + X.509 `cert` (base64,
-/// empty for Basic credentials). The client maps a user (cert CN) to a leaf index.
+/// The X.509 chain a credential carries (base64), `None` for a Basic credential.
+fn x509_chain_b64(credential: &Credential) -> Option<String> {
+    (credential.credential_type() == CredentialType::X509)
+        .then(|| base64::engine::general_purpose::STANDARD.encode(credential.serialized_content()))
+}
+
+/// What a leaf claims (JSON): `sig_pub` (base64 of the signature public key, a 65-byte uncompressed P-256
+/// point) and `cert` (base64 X.509 chain, empty for a Basic credential). MLS treats the chain as opaque, so
+/// the app has to check that the certificate's public key is exactly `sig_pub`, or anyone could carry
+/// another person's certificate.
 #[derive(serde::Serialize)]
-struct MemberInfo {
-    index: u32,
+struct LeafInfo {
+    sig_pub: String,
     cert: String,
 }
 
-/// Our own provider so we control the (serializable) storage, OpenMlsRustCrypto's
-/// storage field is private and it has no "from existing storage" constructor.
-#[derive(Default)]
+impl LeafInfo {
+    fn new(signature_key: &[u8], credential: &Credential) -> Self {
+        Self {
+            sig_pub: base64::engine::general_purpose::STANDARD.encode(signature_key),
+            cert: x509_chain_b64(credential).unwrap_or_default(),
+        }
+    }
+}
+
+/// One group member for `group_members` (JSON): leaf `index` plus its `LeafInfo`.
+#[derive(serde::Serialize)]
+struct MemberInfo {
+    index: u32,
+    #[serde(flatten)]
+    leaf: LeafInfo,
+}
+
+/// The Commit staged for a group, as it was sent (base64), and the Welcome of an add that named its invitee.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StagedRecord {
+    commit: String,
+    invite: Option<Invite>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Invite {
+    user_id: String,
+    welcome: String,
+}
+
+/// A Welcome of an accepted add that the delivery service has yet to take, with the ratchet tree of the epoch it
+/// joins (base64 both). Listed by `undelivered_welcomes`.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WaitingWelcome {
+    user_id: String,
+    welcome: String,
+    tree: String,
+}
+
+fn encode(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Our own provider so we control the (serializable) storage: the stock providers keep their
+/// storage private and have no "from existing storage" constructor. Crypto is libcrux: of the
+/// OpenMLS crypto providers it is the one implementing the hybrid ML-KEM-768 + P-256 KEM of our
+/// ciphersuite (its ML-KEM is formally verified).
 struct Provider {
-    crypto: RustCrypto,
+    crypto: CryptoProvider,
     storage: MemoryStorage,
 }
 
 impl OpenMlsProvider for Provider {
-    type CryptoProvider = RustCrypto;
-    type RandProvider = RustCrypto;
+    type CryptoProvider = CryptoProvider;
+    type RandProvider = CryptoProvider;
     type StorageProvider = MemoryStorage;
     fn storage(&self) -> &MemoryStorage {
         &self.storage
     }
-    fn crypto(&self) -> &RustCrypto {
+    fn crypto(&self) -> &CryptoProvider {
         &self.crypto
     }
-    fn rand(&self) -> &RustCrypto {
+    fn rand(&self) -> &CryptoProvider {
         &self.crypto
     }
 }
 
+fn record_key(prefix: &[u8], group_id: &[u8]) -> Vec<u8> {
+    [prefix, group_id].concat()
+}
+
 impl Provider {
+    fn record<T: serde::de::DeserializeOwned>(
+        &self,
+        prefix: &[u8],
+        group_id: &[u8],
+    ) -> Result<Option<T>, String> {
+        let map = self
+            .storage
+            .values
+            .read()
+            .unwrap_or_else(|e| e.into_inner()); // MLS-6
+        map.get(&record_key(prefix, group_id))
+            .map(|bytes| serde_json::from_slice(bytes).map_err(text))
+            .transpose()
+    }
+
+    fn put_record<T: serde::Serialize>(
+        &self,
+        prefix: &[u8],
+        group_id: &[u8],
+        value: &T,
+    ) -> Result<(), String> {
+        let bytes = serde_json::to_vec(value).map_err(text)?;
+        let mut map = self
+            .storage
+            .values
+            .write()
+            .unwrap_or_else(|e| e.into_inner()); // MLS-6
+        map.insert(record_key(prefix, group_id), bytes);
+        Ok(())
+    }
+
+    fn delete_record(&self, prefix: &[u8], group_id: &[u8]) {
+        let mut map = self
+            .storage
+            .values
+            .write()
+            .unwrap_or_else(|e| e.into_inner()); // MLS-6
+        map.remove(&record_key(prefix, group_id));
+    }
+
     // MemoryStorage.values is a public HashMap<Vec<u8>,Vec<u8>>; we serialize it as
     // a base64-keyed JSON map (the crate's own file-persistence uses the same shape,
     // but that path is fs-based, not usable in wasm).
@@ -105,7 +224,8 @@ impl Provider {
             }
         }
         Ok(Self {
-            crypto: RustCrypto::default(),
+            crypto: CryptoProvider::new()
+                .map_err(|e| format!("mls crypto: no system randomness: {e:?}"))?,
             storage,
         })
     }
@@ -157,7 +277,7 @@ pub struct Decoded {
 
 #[wasm_bindgen]
 impl Decoded {
-    /// "application" (content = plaintext) | "commit" (membership changed) | "other".
+    /// "application" (content = plaintext) | "commit" (a new epoch: members or their certificates changed).
     #[wasm_bindgen(getter)]
     pub fn kind(&self) -> String {
         self.kind.clone()
@@ -228,7 +348,7 @@ impl MlsClient {
     /// Swap the identity's credential to the enrolled X.509 cert chain (H5):
     /// keeps the same P-256 signer. Call after enrolling with the central PKI.
     /// The chain bytes are opaque to MLS; peers validate them against the root CA
-    /// (see `member_certificates`).
+    /// (see `group_members`). Groups already joined keep the old leaf until `update_certificate`.
     pub fn set_certificate(&mut self, cert_chain: &[u8]) -> Result<(), JsError> {
         let pubkey = self.signer()?.public().to_vec();
         self.cwk = Some(CredentialWithKey {
@@ -241,31 +361,23 @@ impl MlsClient {
     /// The X.509 credential (cert chain, base64) of every member of a group, for
     /// client-side chain validation against the network root CA (H5-H7).
     pub fn member_certificates(&self, group_id: &[u8]) -> Result<Vec<String>, JsError> {
-        use base64::engine::general_purpose::STANDARD;
         let group = self.load_group(group_id)?;
-        let mut out = Vec::new();
-        for m in group.members() {
-            if m.credential.credential_type() == CredentialType::X509 {
-                out.push(STANDARD.encode(m.credential.serialized_content()));
-            }
-        }
-        Ok(out)
+        Ok(group
+            .members()
+            .filter_map(|m| x509_chain_b64(&m.credential))
+            .collect())
     }
 
-    /// Members as JSON `[{ "index", "cert"(base64) }]`, the client maps a user (by
-    /// cert CN) to a leaf index for removal. Each device is its own leaf (H8).
+    /// Members as JSON `[{ "index", "sig_pub"(base64), "cert"(base64) }]`: the client holds every
+    /// leaf's certificate to its `sig_pub`, maps a user (cert CN) to leaf indices for removal and
+    /// knows its own leaf by its own `sig_pub`. Each device is its own leaf (H8).
     pub fn group_members(&self, group_id: &[u8]) -> Result<String, JsError> {
-        use base64::engine::general_purpose::STANDARD;
         let group = self.load_group(group_id)?;
         let members: Vec<MemberInfo> = group
             .members()
             .map(|m| MemberInfo {
                 index: m.index.u32(),
-                cert: if m.credential.credential_type() == CredentialType::X509 {
-                    STANDARD.encode(m.credential.serialized_content())
-                } else {
-                    String::new()
-                },
+                leaf: LeafInfo::new(&m.signature_key, &m.credential),
             })
             .collect();
         serde_json::to_string(&members).map_err(err)
@@ -286,8 +398,10 @@ impl MlsClient {
             .remove_members(&self.provider, self.signer()?, &leaves)
             .map_err(err)?;
         // Two-phase (DS-safe): stage only, caller submits the Commit, then merge_commit
-        // on accept / clear_commit on epoch conflict (see add_member).
-        commit.tls_serialize_detached().map_err(err)
+        // on accept / clear_commit on refusal (see add_member).
+        let commit = commit.tls_serialize_detached().map_err(err)?;
+        self.keep_staged(group_id, &commit, None).map_err(err)?;
+        Ok(commit)
     }
 
     fn signer(&self) -> Result<&SignatureKeyPair, JsError> {
@@ -297,6 +411,44 @@ impl MlsClient {
     }
     fn cwk(&self) -> Result<CredentialWithKey, JsError> {
         self.cwk.clone().ok_or_else(|| JsError::new("no identity"))
+    }
+
+    /// Parse a published KeyPackage and check what it says about itself: both signatures, the
+    /// ciphersuite, and a lifetime that is running now and is short enough to accept (RFC 9420,
+    /// section 7.3, leaves the maximum to the client; OpenMLS's is about three months). Who the
+    /// credential belongs to is not checked here: the app holds the certificate chain to the CA.
+    fn valid_key_package(&self, key_package: &[u8]) -> Result<KeyPackage, String> {
+        let kp = KeyPackageIn::tls_deserialize_exact(key_package)
+            .map_err(text)?
+            .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+            .map_err(text)?;
+        if kp.ciphersuite() != CIPHERSUITE {
+            return Err(format!(
+                "key package: wrong ciphersuite {:?}",
+                kp.ciphersuite()
+            ));
+        }
+        if !kp.life_time().has_acceptable_range() {
+            return Err("key package: lifetime too long".into());
+        }
+        Ok(kp)
+    }
+
+    /// `{ "sig_pub"(base64), "cert"(base64) }` of a KeyPackage, for the app to check before it adds
+    /// the device. Errors on a KeyPackage that is malformed, forged, expired or of another suite.
+    pub fn key_package_info(&self, key_package: &[u8]) -> Result<String, JsError> {
+        self.key_package_leaf(key_package).map_err(err)
+    }
+
+    /// Inner layer of `key_package_info`, unit-testable natively.
+    fn key_package_leaf(&self, key_package: &[u8]) -> Result<String, String> {
+        let kp = self.valid_key_package(key_package)?;
+        let leaf = kp.leaf_node();
+        serde_json::to_string(&LeafInfo::new(
+            leaf.signature_key().as_slice(),
+            leaf.credential(),
+        ))
+        .map_err(text)
     }
 
     /// MLS-3: `KeyPackageIn::validate` only checks a KeyPackage's self-signature, NOT that its
@@ -338,6 +490,7 @@ impl MlsClient {
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(CIPHERSUITE)
             .capabilities(caps())
+            .max_past_epochs(PAST_EPOCHS)
             .build();
         let group = match group_id {
             Some(gid) => MlsGroup::new_with_group_id(
@@ -372,18 +525,26 @@ impl MlsClient {
     fn call_secret(&self, group_id: &[u8], context: &[u8]) -> Result<Vec<u8>, String> {
         let gid = GroupId::from_slice(group_id);
         let group = MlsGroup::load(self.provider.storage(), &gid)
-            .map_err(|e| format!("{e:?}"))?
+            .map_err(text)?
             .ok_or_else(|| "group not found".to_string())?;
         group
-            .export_secret(&self.provider, CALL_SECRET_LABEL, context, CALL_SECRET_LEN)
-            .map_err(|e| format!("{e:?}"))
+            .export_secret(
+                self.provider.crypto(),
+                CALL_SECRET_LABEL,
+                context,
+                CALL_SECRET_LEN,
+            )
+            .map(|secret| secret.as_ref().to_vec())
+            .map_err(text)
     }
 
     /// Whether this client already holds the group (has joined / created it). Lets the
     /// UI show a "waiting to be admitted" state for a new device (H8) not yet added.
     pub fn has_group(&self, group_id: &[u8]) -> bool {
+        // A group this device was removed from is kept stored but is no longer ours: the app treats it as absent, so
+        // it asks to be added again.
         let gid = GroupId::from_slice(group_id);
-        matches!(MlsGroup::load(self.provider.storage(), &gid), Ok(Some(_)))
+        matches!(MlsGroup::load(self.provider.storage(), &gid), Ok(Some(group)) if group.is_active())
     }
 
     fn load_group(&self, group_id: &[u8]) -> Result<MlsGroup, JsError> {
@@ -394,16 +555,18 @@ impl MlsClient {
     }
 
     /// Add a member by their published KeyPackage: Commit + Welcome (+ ratchet tree).
+    ///
+    /// With `invitee` (the app's id of who is added) the Welcome also waits in the state once the Commit is merged,
+    /// listed by `undelivered_welcomes` until `drop_welcome`: after a restart the add can't be staged again (the
+    /// leaf is already in the group), so a Welcome that was never delivered would leave the member outside.
     pub fn add_member(
         &mut self,
         group_id: &[u8],
         key_package: &[u8],
+        invitee: Option<String>,
     ) -> Result<AddResult, JsError> {
         let mut group = self.load_group(group_id)?;
-        let kp_in = KeyPackageIn::tls_deserialize_exact(key_package).map_err(err)?;
-        let kp = kp_in
-            .validate(self.provider.crypto(), ProtocolVersion::Mls10)
-            .map_err(err)?;
+        let kp = self.valid_key_package(key_package).map_err(err)?;
         // MLS-3: reject an unverifiable (non-X.509) member in a CA-backed group.
         self.require_verifiable_member(&kp).map_err(err)?;
         let (commit, welcome, _gi) = group
@@ -413,16 +576,143 @@ impl MlsClient {
         // Commit per epoch, so the caller submits `commit` first and only then calls
         // `merge_commit` (on accept) or `clear_commit` (on epoch conflict). Merging
         // eagerly would diverge our state from the group if another member's Commit won.
-        Ok(AddResult {
+        let added = AddResult {
             commit: commit.tls_serialize_detached().map_err(err)?,
             welcome: welcome.tls_serialize_detached().map_err(err)?,
-        })
+        };
+        let invite = invitee.map(|user_id| Invite {
+            user_id,
+            welcome: encode(&added.welcome),
+        });
+        self.keep_staged(group_id, &added.commit, invite)
+            .map_err(err)?;
+        Ok(added)
+    }
+
+    /// Renew the certificate on this device's own leaf: a self-update Commit carrying the new X.509
+    /// chain under the same signature key. Staged like `add_member`: submit the Commit, then
+    /// `merge_commit` on accept or `clear_commit` on an epoch conflict. The client's stored
+    /// credential changes at once (as with `set_certificate`), whatever the DS answers, so later
+    /// KeyPackages and groups carry the new chain.
+    pub fn update_certificate(
+        &mut self,
+        group_id: &[u8],
+        cert_chain: &[u8],
+    ) -> Result<Vec<u8>, JsError> {
+        let mut group = self.load_group(group_id)?;
+        self.set_certificate(cert_chain)?;
+        let parameters = LeafNodeParameters::builder()
+            .with_credential_with_key(self.cwk()?)
+            .build();
+        let commit = group
+            .self_update(&self.provider, self.signer()?, parameters)
+            .map_err(err)?
+            .into_commit()
+            .tls_serialize_detached()
+            .map_err(err)?;
+        self.keep_staged(group_id, &commit, None).map_err(err)?;
+        Ok(commit)
+    }
+
+    fn keep_staged(
+        &self,
+        group_id: &[u8],
+        commit: &[u8],
+        invite: Option<Invite>,
+    ) -> Result<(), String> {
+        let record = StagedRecord {
+            commit: encode(commit),
+            invite,
+        };
+        self.provider.put_record(STAGED_PREFIX, group_id, &record)
+    }
+
+    /// The staged record of a group, while OpenMLS still holds the pending Commit it describes.
+    fn staged(&self, group: &MlsGroup) -> Result<Option<StagedRecord>, String> {
+        if group.pending_commit().is_none() {
+            return Ok(None);
+        }
+        self.provider
+            .record(STAGED_PREFIX, group.group_id().as_slice())
+    }
+
+    /// The Commit staged for a group and neither merged nor cleared yet, `None` when there is none. A client that
+    /// restarted, or never heard the delivery service's answer, holds it against the service's log or sends these
+    /// bytes again: `process` merges it when it is read back, and drops it when another member's Commit is.
+    pub fn pending_commit(&self, group_id: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
+        let group = self.load_group(group_id)?;
+        self.pending_bytes(&group).map_err(err)
+    }
+
+    /// Inner layer of `pending_commit`, unit-testable natively.
+    fn pending_bytes(&self, group: &MlsGroup) -> Result<Option<Vec<u8>>, String> {
+        self.staged(group)?
+            .map(|record| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(record.commit)
+                    .map_err(text)
+            })
+            .transpose()
     }
 
     /// Merge our own pending Commit once the DS accepted it (two-phase step 2, accept).
     pub fn merge_commit(&mut self, group_id: &[u8]) -> Result<(), JsError> {
         let mut group = self.load_group(group_id)?;
-        group.merge_pending_commit(&self.provider).map_err(err)
+        self.merge_own(&mut group).map_err(|e| JsError::new(&e))
+    }
+
+    /// Merge the pending Commit, and queue the Welcome of an add with the tree it was made for.
+    fn merge_own(&mut self, group: &mut MlsGroup) -> Result<(), String> {
+        let group_id = group.group_id().as_slice().to_vec();
+        let invite = self.staged(group)?.and_then(|record| record.invite);
+        group.merge_pending_commit(&self.provider).map_err(text)?;
+        if let Some(Invite { user_id, welcome }) = invite {
+            let tree = group
+                .export_ratchet_tree()
+                .tls_serialize_detached()
+                .map_err(text)?;
+            let mut waiting = self.waiting_welcomes(&group_id)?;
+            waiting.push(WaitingWelcome {
+                user_id,
+                welcome,
+                tree: encode(&tree),
+            });
+            self.provider
+                .put_record(WELCOMES_PREFIX, &group_id, &waiting)?;
+        }
+        self.provider.delete_record(STAGED_PREFIX, &group_id);
+        Ok(())
+    }
+
+    fn waiting_welcomes(&self, group_id: &[u8]) -> Result<Vec<WaitingWelcome>, String> {
+        Ok(self
+            .provider
+            .record(WELCOMES_PREFIX, group_id)?
+            .unwrap_or_default())
+    }
+
+    /// The Welcomes of accepted adds still to be delivered, oldest first, as JSON
+    /// `[{ "userId", "welcome"(base64), "tree"(base64) }]`.
+    pub fn undelivered_welcomes(&self, group_id: &[u8]) -> Result<String, JsError> {
+        self.welcomes_json(group_id).map_err(err)
+    }
+
+    /// Inner layer of `undelivered_welcomes`, unit-testable natively.
+    fn welcomes_json(&self, group_id: &[u8]) -> Result<String, String> {
+        serde_json::to_string(&self.waiting_welcomes(group_id)?).map_err(text)
+    }
+
+    /// Forget a queued Welcome (the base64 `welcome` of the list): delivered, or refused for good.
+    pub fn drop_welcome(&mut self, group_id: &[u8], welcome: &str) -> Result<(), JsError> {
+        self.forget_welcome(group_id, welcome).map_err(err)
+    }
+
+    /// Inner layer of `drop_welcome`, unit-testable natively.
+    fn forget_welcome(&mut self, group_id: &[u8], welcome: &str) -> Result<(), String> {
+        let mut waiting = self.waiting_welcomes(group_id)?;
+        waiting.retain(|w| w.welcome != welcome);
+        self.provider
+            .put_record(WELCOMES_PREFIX, group_id, &waiting)
     }
 
     /// Export the group's ratchet tree (post-merge) to send alongside a Welcome so the
@@ -440,25 +730,55 @@ impl MlsClient {
         let mut group = self.load_group(group_id)?;
         group
             .clear_pending_commit(self.provider.storage())
-            .map_err(err)
+            .map_err(err)?;
+        self.provider.delete_record(STAGED_PREFIX, group_id);
+        Ok(())
     }
 
     /// Join a group from a Welcome (+ the group's ratchet tree). Returns group id.
     pub fn join(&mut self, welcome: &[u8], ratchet_tree: &[u8]) -> Result<Vec<u8>, JsError> {
-        let welcome_in = MlsMessageIn::tls_deserialize_exact(welcome).map_err(err)?;
+        self.join_group(welcome, ratchet_tree)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Inner layer of `join`, unit-testable natively (a `JsError` panics off-wasm).
+    fn join_group(&mut self, welcome: &[u8], ratchet_tree: &[u8]) -> Result<Vec<u8>, String> {
+        let welcome_in = MlsMessageIn::tls_deserialize_exact(welcome).map_err(text)?;
         let welcome = match welcome_in.extract() {
             MlsMessageBodyIn::Welcome(w) => w,
-            _ => return Err(JsError::new("not a welcome")),
+            _ => return Err("not a welcome".into()),
         };
-        let rt = RatchetTreeIn::tls_deserialize_exact(ratchet_tree).map_err(err)?;
-        let staged = StagedWelcome::new_from_welcome(
-            &self.provider,
-            &MlsGroupJoinConfig::default(),
-            welcome,
-            Some(rt),
-        )
-        .map_err(err)?;
-        let group = staged.into_group(&self.provider).map_err(err)?;
+        let rt = RatchetTreeIn::tls_deserialize_exact(ratchet_tree).map_err(text)?;
+        let config = MlsGroupJoinConfig::builder()
+            .max_past_epochs(PAST_EPOCHS)
+            .build();
+        let builder = StagedWelcome::build_from_welcome(&self.provider, &config, welcome)
+            .map_err(text)?
+            .with_ratchet_tree(rt);
+        // A device that was removed (it was offline past its certificate, or failed a check) still stores the old
+        // group, which would refuse the Welcome that adds it back. Only that copy is replaced: a group this device is
+        // still a member of keeps refusing a second Welcome.
+        let gid = builder
+            .processed_welcome()
+            .unverified_group_info()
+            .group_id()
+            .clone();
+        let removed = matches!(
+            MlsGroup::load(self.provider.storage(), &gid),
+            Ok(Some(old)) if !old.is_active()
+        );
+        let builder = if removed {
+            // Welcomes queued by the old copy join a group this device was since removed from.
+            self.provider.delete_record(WELCOMES_PREFIX, gid.as_slice());
+            builder.replace_old_group()
+        } else {
+            builder
+        };
+        let group = builder
+            .build()
+            .map_err(text)?
+            .into_group(&self.provider)
+            .map_err(text)?;
         Ok(group.group_id().as_slice().to_vec())
     }
 
@@ -473,35 +793,57 @@ impl MlsClient {
 
     /// Process an inbound message (application ciphertext or a handshake Commit).
     pub fn process(&mut self, group_id: &[u8], message: &[u8]) -> Result<Decoded, JsError> {
-        let mut group = self.load_group(group_id)?;
-        let msg_in = MlsMessageIn::tls_deserialize_exact(message).map_err(err)?;
-        let protocol = msg_in.try_into_protocol_message().map_err(err)?;
+        self.process_message(group_id, message)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Inner layer of `process`, unit-testable natively (a `JsError` panics off-wasm).
+    fn process_message(&mut self, group_id: &[u8], message: &[u8]) -> Result<Decoded, String> {
+        let gid = GroupId::from_slice(group_id);
+        let mut group = MlsGroup::load(self.provider.storage(), &gid)
+            .map_err(text)?
+            .ok_or_else(|| "group not found".to_string())?;
+        // My own staged Commit read back from the delivery service: it was accepted. OpenMLS can't decrypt what this
+        // client encrypted, so it is told apart by its bytes.
+        if self.pending_bytes(&group)?.as_deref() == Some(message) {
+            self.merge_own(&mut group)?;
+            return Ok(Decoded {
+                kind: "commit".into(),
+                content: vec![],
+            });
+        }
+        let msg_in = MlsMessageIn::tls_deserialize_exact(message).map_err(text)?;
+        let protocol = msg_in.try_into_protocol_message().map_err(text)?;
         let processed = group
             .process_message(&self.provider, protocol)
-            .map_err(err)?;
+            .map_err(text)?;
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app) => Ok(Decoded {
                 kind: "application".into(),
                 content: app.into_bytes(),
             }),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                group.merge_staged_commit(&self.provider, *staged).map_err(err)?;
+                group
+                    .merge_staged_commit(&self.provider, *staged)
+                    .map_err(text)?;
+                // Another member's Commit took the epoch: merging it discarded the one staged here.
+                self.provider.delete_record(STAGED_PREFIX, group_id);
                 Ok(Decoded { kind: "commit".into(), content: vec![] })
             }
             // MLS-7: the app's DS protocol only ever exchanges application messages + self-contained
             // Commits (add_member/remove_members). A bare Proposal / external-join proposal (or any
             // other content) is unexpected and was previously swallowed as "other", reject it loudly
             // so a misbehaving or incompatible peer is surfaced instead of silently dropped.
-            _ => Err(JsError::new(
-                "unexpected MLS message (protocol carries application messages + full commits only)",
-            )),
+            _ => Err(
+                "unexpected MLS message (protocol carries application messages + full commits only)".into(),
+            ),
         }
     }
 }
 
-// --- WASM feasibility marker (kept) ---
+/// The MLS ciphersuite code this engine speaks (the app checks it against the protocol it expects).
 #[wasm_bindgen]
-pub fn p256_ciphersuite() -> u16 {
+pub fn ciphersuite() -> u16 {
     CIPHERSUITE as u16
 }
 
@@ -530,7 +872,7 @@ mod tests {
         bob.set_certificate(b"cert-chain-bob").unwrap();
         let kp = bob.create_key_package().unwrap();
 
-        let add = alice.add_member(&gid, &kp).unwrap();
+        let add = alice.add_member(&gid, &kp, None).unwrap();
         alice.merge_commit(&gid).unwrap(); // two-phase: accept our own add
         let tree = alice.export_tree(&gid).unwrap(); // post-merge tree for the joiner
         bob.join(&add.welcome, &tree).unwrap();
@@ -556,7 +898,7 @@ mod tests {
         let bob_kp = bob.create_key_package().unwrap();
 
         // Alice adds Bob: Commit + Welcome, then accepts (two-phase) + exports the tree.
-        let add = alice.add_member(&gid, &bob_kp).unwrap();
+        let add = alice.add_member(&gid, &bob_kp, None).unwrap();
         alice.merge_commit(&gid).unwrap();
         let tree = alice.export_tree(&gid).unwrap();
 
@@ -587,7 +929,7 @@ mod tests {
         let mut bob = MlsClient::new(None).unwrap();
         bob.create_identity("bob").unwrap();
         let bob_kp = bob.create_key_package().unwrap();
-        let add = alice.add_member(&gid, &bob_kp).unwrap();
+        let add = alice.add_member(&gid, &bob_kp, None).unwrap();
         alice.merge_commit(&gid).unwrap();
         let tree = alice.export_tree(&gid).unwrap();
         bob.join(&add.welcome, &tree).unwrap();
@@ -613,6 +955,41 @@ mod tests {
         // Alice (sole remaining member) can still send after the rotation.
         let ct = alice.encrypt(&gid, b"post-removal").unwrap();
         assert!(!ct.is_empty());
+    }
+
+    #[test]
+    fn a_removed_device_joins_again() {
+        let (mut alice, _alice_pub, mut bob, bob_pub, gid) = certificated_pair();
+        let index_of_bob = || -> u32 {
+            let members: Vec<serde_json::Value> =
+                serde_json::from_str(&alice.group_members(&gid).unwrap()).unwrap();
+            members
+                .iter()
+                .find(|m| m["sig_pub"] == b64(&bob_pub))
+                .unwrap()["index"]
+                .as_u64()
+                .unwrap() as u32
+        };
+        let bob_index = index_of_bob();
+
+        // Removed: the stored copy no longer counts, and the next Welcome replaces it.
+        let removal = alice.remove_members(&gid, vec![bob_index]).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        bob.process_message(&gid, &removal).unwrap();
+        assert!(!bob.has_group(&gid));
+        assert!(alice.has_group(&gid));
+
+        let kp = bob.create_key_package().unwrap();
+        let add = alice.add_member(&gid, &kp, None).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        bob.join_group(&add.welcome, &alice.export_tree(&gid).unwrap())
+            .unwrap();
+        assert!(bob.has_group(&gid));
+        let ct = alice.encrypt(&gid, b"welcome back").unwrap();
+        assert_eq!(
+            bob.process_message(&gid, &ct).unwrap().content(),
+            b"welcome back"
+        );
     }
 
     #[test]
@@ -662,7 +1039,7 @@ mod tests {
         let mut bob = MlsClient::new(None).unwrap();
         bob.create_identity("bob").unwrap();
         let bob_kp = bob.create_key_package().unwrap();
-        let add = alice.add_member(&gid, &bob_kp).unwrap();
+        let add = alice.add_member(&gid, &bob_kp, None).unwrap();
         alice.merge_commit(&gid).unwrap();
         let tree = alice.export_tree(&gid).unwrap();
         bob.join(&add.welcome, &tree).unwrap();
@@ -679,7 +1056,7 @@ mod tests {
         let mut carol = MlsClient::new(None).unwrap();
         carol.create_identity("carol").unwrap();
         let carol_kp = carol.create_key_package().unwrap();
-        let add2 = alice.add_member(&gid, &carol_kp).unwrap();
+        let add2 = alice.add_member(&gid, &carol_kp, None).unwrap();
         alice.merge_commit(&gid).unwrap();
         bob.process(&gid, &add2.commit).unwrap();
         let a2 = alice.call_secret(&gid, b"call-1").unwrap();
@@ -708,10 +1085,250 @@ mod tests {
         (bob, kp)
     }
 
+    fn members(client: &MlsClient, gid: &[u8]) -> Vec<serde_json::Value> {
+        serde_json::from_str(&client.group_members(gid).unwrap()).unwrap()
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// The `cert` of the leaf whose `sig_pub` is this key.
+    fn cert_of(client: &MlsClient, gid: &[u8], sig_pub: &[u8]) -> String {
+        let leaf = members(client, gid)
+            .into_iter()
+            .find(|m| m["sig_pub"] == b64(sig_pub))
+            .expect("member with this signature key");
+        leaf["cert"].as_str().unwrap().to_string()
+    }
+
+    /// Alice and Bob, both certificated, in one group at epoch 1.
+    fn certificated_pair() -> (MlsClient, Vec<u8>, MlsClient, Vec<u8>, Vec<u8>) {
+        let mut alice = MlsClient::new(None).unwrap();
+        let alice_pub = alice.create_identity("alice").unwrap();
+        alice.set_certificate(b"cert-alice-1").unwrap();
+        let gid = alice.create_group(None).unwrap();
+
+        let mut bob = MlsClient::new(None).unwrap();
+        let bob_pub = bob.create_identity("bob").unwrap();
+        bob.set_certificate(b"cert-bob-1").unwrap();
+        let kp = bob.create_key_package().unwrap();
+
+        let add = alice.add_member(&gid, &kp, None).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        bob.join(&add.welcome, &alice.export_tree(&gid).unwrap())
+            .unwrap();
+        (alice, alice_pub, bob, bob_pub, gid)
+    }
+
+    /// What `create_key_package` builds, with the suite and lifetime chosen by the test.
+    fn custom_key_package(client: &MlsClient, suite: Ciphersuite, lifetime: Lifetime) -> Vec<u8> {
+        KeyPackage::builder()
+            .leaf_node_capabilities(Capabilities::new(
+                None,
+                Some(&[suite]),
+                None,
+                None,
+                Some(&[CredentialType::Basic, CredentialType::X509]),
+            ))
+            .key_package_lifetime(lifetime)
+            .build(
+                suite,
+                &client.provider,
+                client.signer.as_ref().unwrap(),
+                client.cwk.clone().unwrap(),
+            )
+            .unwrap()
+            .key_package()
+            .tls_serialize_detached()
+            .unwrap()
+    }
+
     #[test]
-    fn p256_ciphersuite_returns_expected_id() {
-        // MLS_128_DHKEMP256_AES128GCM_SHA256_P256 = 0x0002 (RFC 9420 §17.1).
-        assert_eq!(p256_ciphersuite(), 2);
+    fn sig_pub_is_the_signers_uncompressed_p256_point() {
+        let (alice, alice_pub, bob, bob_pub, gid) = certificated_pair();
+        // The certificate is issued for these bytes (`p256Pub`): 0x04 || X || Y.
+        assert_eq!(alice_pub.len(), 65);
+        assert_eq!(alice_pub[0], 0x04);
+        for client in [&alice, &bob] {
+            assert_eq!(cert_of(client, &gid, &alice_pub), b64(b"cert-alice-1"));
+            assert_eq!(cert_of(client, &gid, &bob_pub), b64(b"cert-bob-1"));
+        }
+        assert_eq!(members(&alice, &gid)[0]["index"], 0);
+    }
+
+    #[test]
+    fn a_reloaded_identity_keeps_the_same_sig_pub() {
+        let mut alice = MlsClient::new(None).unwrap();
+        let alice_pub = alice.create_identity("alice").unwrap();
+        let state = alice.export_state().unwrap();
+        let mut restored = MlsClient::new(Some(state.into_boxed_slice())).unwrap();
+        restored.load_identity("alice", &alice_pub).unwrap();
+        restored.set_certificate(b"cert-alice-1").unwrap();
+        let gid = restored.create_group(None).unwrap();
+        assert_eq!(cert_of(&restored, &gid, &alice_pub), b64(b"cert-alice-1"));
+    }
+
+    #[test]
+    fn key_package_info_reports_the_signature_key_and_certificate() {
+        let mut bob = MlsClient::new(None).unwrap();
+        let bob_pub = bob.create_identity("bob").unwrap();
+        let basic = bob.create_key_package().unwrap();
+        bob.set_certificate(b"cert-bob-1").unwrap();
+        let certificated = bob.create_key_package().unwrap();
+
+        let (alice, _gid) = alice_with_group(None);
+        for (kp, cert) in [(basic, String::new()), (certificated, b64(b"cert-bob-1"))] {
+            let info: serde_json::Value =
+                serde_json::from_str(&alice.key_package_info(&kp).unwrap()).unwrap();
+            assert_eq!(
+                info,
+                serde_json::json!({ "sig_pub": b64(&bob_pub), "cert": cert })
+            );
+        }
+    }
+
+    #[test]
+    fn key_package_info_refuses_forged_expired_overlong_and_foreign_suite() {
+        let (bob, kp) = bob_key_package("bob", Some(b"cert-bob-1"));
+        let (alice, _gid) = alice_with_group(None);
+        let refusal = |kp: &[u8]| alice.key_package_leaf(kp).unwrap_err();
+
+        assert!(alice.key_package_leaf(b"not a key package").is_err());
+
+        // Forged: a flipped bit in the outer signature (the last field).
+        let mut forged = kp.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        assert!(refusal(&forged).contains("InvalidSignature"));
+
+        // Forged: another certificate spliced over the signed one.
+        let mut spliced = kp;
+        let at = spliced
+            .windows(10)
+            .position(|w| w == b"cert-bob-1")
+            .unwrap();
+        spliced[at..at + 10].copy_from_slice(b"cert-eve-1");
+        assert!(refusal(&spliced).contains("InvalidLeafNodeSignature"));
+
+        let expired = custom_key_package(&bob, CIPHERSUITE, Lifetime::init(1, 2));
+        assert!(refusal(&expired).contains("Expired"));
+
+        let overlong = custom_key_package(&bob, CIPHERSUITE, Lifetime::new(60 * 60 * 24 * 365));
+        assert_eq!(refusal(&overlong), "key package: lifetime too long");
+
+        let classical = custom_key_package(
+            &bob,
+            Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256,
+            Lifetime::default(),
+        );
+        assert!(refusal(&classical).contains("wrong ciphersuite"));
+    }
+
+    #[test]
+    fn a_message_from_a_recent_epoch_still_opens_after_a_commit() {
+        let (mut alice, _alice_pub, mut bob, _bob_pub, gid) = certificated_pair();
+        let renew = |alice: &mut MlsClient, bob: &mut MlsClient, tag: String| {
+            let commit = alice.update_certificate(&gid, tag.as_bytes()).unwrap();
+            alice.merge_commit(&gid).unwrap();
+            bob.process_message(&gid, &commit).unwrap();
+        };
+        let mut late = Vec::new();
+        for n in 0..PAST_EPOCHS {
+            late.push(
+                bob.encrypt(&gid, format!("before commit {n}").as_bytes())
+                    .unwrap(),
+            );
+            renew(&mut alice, &mut bob, format!("cert-alice-{n}"));
+        }
+        for (n, ct) in late.iter().enumerate() {
+            let opened = alice.process_message(&gid, ct).unwrap();
+            assert_eq!(opened.content(), format!("before commit {n}").as_bytes());
+        }
+
+        // One epoch further back than the window: gone, as it should be.
+        let too_old = bob.encrypt(&gid, b"too old").unwrap();
+        for n in 0..=PAST_EPOCHS {
+            renew(&mut alice, &mut bob, format!("cert-alice-x{n}"));
+        }
+        assert!(alice.process_message(&gid, &too_old).is_err());
+    }
+
+    #[test]
+    fn update_certificate_is_seen_by_the_other_members() {
+        let (mut alice, alice_pub, mut bob, bob_pub, gid) = certificated_pair();
+
+        // The group creator renews.
+        let commit = alice.update_certificate(&gid, b"cert-alice-2").unwrap();
+        // Staged only: nothing changes until the DS accepts.
+        assert_eq!(cert_of(&alice, &gid, &alice_pub), b64(b"cert-alice-1"));
+        alice.merge_commit(&gid).unwrap();
+        assert_eq!(bob.process(&gid, &commit).unwrap().kind(), "commit");
+        for client in [&alice, &bob] {
+            assert_eq!(client.group_epoch(&gid).unwrap(), 2.0);
+            assert_eq!(cert_of(client, &gid, &alice_pub), b64(b"cert-alice-2"));
+            assert_eq!(cert_of(client, &gid, &bob_pub), b64(b"cert-bob-1"));
+        }
+
+        // An added member renews too.
+        let commit = bob.update_certificate(&gid, b"cert-bob-2").unwrap();
+        bob.merge_commit(&gid).unwrap();
+        alice.process(&gid, &commit).unwrap();
+        assert_eq!(cert_of(&alice, &gid, &bob_pub), b64(b"cert-bob-2"));
+
+        // Messages flow in the new epoch, and later KeyPackages carry the new chain.
+        let ct = bob.encrypt(&gid, b"renewed").unwrap();
+        assert_eq!(alice.process(&gid, &ct).unwrap().content(), b"renewed");
+        let kp = bob.create_key_package().unwrap();
+        let info: serde_json::Value =
+            serde_json::from_str(&alice.key_package_info(&kp).unwrap()).unwrap();
+        assert_eq!(info["cert"], b64(b"cert-bob-2"));
+
+        // A newcomer joins the updated tree.
+        let (mut carol, carol_kp) = bob_key_package("carol", Some(b"cert-carol-1"));
+        let add = alice.add_member(&gid, &carol_kp, None).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        carol
+            .join(&add.welcome, &alice.export_tree(&gid).unwrap())
+            .unwrap();
+        assert_eq!(cert_of(&carol, &gid, &alice_pub), b64(b"cert-alice-2"));
+        assert_eq!(cert_of(&carol, &gid, &bob_pub), b64(b"cert-bob-2"));
+    }
+
+    #[test]
+    fn update_certificate_puts_a_certificate_on_a_basic_leaf() {
+        let (mut alice, gid) = alice_with_group(None);
+        alice.update_certificate(&gid, b"cert-alice-1").unwrap();
+        alice.merge_commit(&gid).unwrap();
+        assert_eq!(
+            alice.member_certificates(&gid).unwrap(),
+            vec![b64(b"cert-alice-1")]
+        );
+    }
+
+    #[test]
+    fn a_rejected_certificate_update_is_cleared_and_retried() {
+        let (mut alice, alice_pub, mut bob, bob_pub, gid) = certificated_pair();
+
+        // Both renew in epoch 1; the DS takes Bob's Commit.
+        alice.update_certificate(&gid, b"cert-alice-2").unwrap();
+        let winner = bob.update_certificate(&gid, b"cert-bob-2").unwrap();
+        bob.merge_commit(&gid).unwrap();
+        alice.clear_commit(&gid).unwrap();
+        alice.process(&gid, &winner).unwrap();
+        assert_eq!(cert_of(&alice, &gid, &bob_pub), b64(b"cert-bob-2"));
+        assert_eq!(cert_of(&alice, &gid, &alice_pub), b64(b"cert-alice-1"));
+
+        let retry = alice.update_certificate(&gid, b"cert-alice-2").unwrap();
+        alice.merge_commit(&gid).unwrap();
+        bob.process(&gid, &retry).unwrap();
+        assert_eq!(cert_of(&bob, &gid, &alice_pub), b64(b"cert-alice-2"));
+        assert_eq!(bob.group_epoch(&gid).unwrap(), 3.0);
+    }
+
+    #[test]
+    fn ciphersuite_is_the_hybrid_post_quantum_suite() {
+        // MLS_128_MLKEM768P256_AES128GCM_SHA256_P256 = 0x0012 (draft-ietf-mls-pq-ciphersuites).
+        assert_eq!(ciphersuite(), 0x0012);
     }
 
     #[test]
@@ -730,7 +1347,7 @@ mod tests {
     fn add_result_getters_return_commit_and_welcome_bytes() {
         let (mut alice, gid) = alice_with_group(None);
         let (mut bob, kp) = bob_key_package("bob", None);
-        let add = alice.add_member(&gid, &kp).unwrap();
+        let add = alice.add_member(&gid, &kp, None).unwrap();
 
         // Getters hand out the staged bytes (repeatable, owned copies).
         let commit = add.commit();
@@ -755,7 +1372,7 @@ mod tests {
         alice.set_certificate(b"cert-chain-alice").unwrap();
         let gid = alice.create_group(None).unwrap();
         let (_bob, kp) = bob_key_package("bob", Some(b"cert-chain-bob"));
-        alice.add_member(&gid, &kp).unwrap();
+        alice.add_member(&gid, &kp, None).unwrap();
         alice.merge_commit(&gid).unwrap();
 
         let members: Vec<serde_json::Value> =
@@ -787,7 +1404,7 @@ mod tests {
     fn clear_commit_discards_pending_add() {
         let (mut alice, gid) = alice_with_group(None);
         let (_bob, bob_kp) = bob_key_package("bob", None);
-        alice.add_member(&gid, &bob_kp).unwrap();
+        alice.add_member(&gid, &bob_kp, None).unwrap();
 
         // DS rejected the commit: drop it; the epoch and roster are unchanged.
         alice.clear_commit(&gid).unwrap();
@@ -798,7 +1415,7 @@ mod tests {
 
         // The group is usable again: a fresh add + merge advances the epoch with 2 members.
         let (_carol, carol_kp) = bob_key_package("carol", None);
-        alice.add_member(&gid, &carol_kp).unwrap();
+        alice.add_member(&gid, &carol_kp, None).unwrap();
         alice.merge_commit(&gid).unwrap();
         assert_eq!(alice.group_epoch(&gid).unwrap(), 1.0);
         let after: Vec<serde_json::Value> =
@@ -810,7 +1427,7 @@ mod tests {
     fn export_call_secret_matches_across_members_and_differs_per_context() {
         let (mut alice, gid) = alice_with_group(None);
         let (mut bob, kp) = bob_key_package("bob", None);
-        let add = alice.add_member(&gid, &kp).unwrap();
+        let add = alice.add_member(&gid, &kp, None).unwrap();
         alice.merge_commit(&gid).unwrap();
         let tree = alice.export_tree(&gid).unwrap();
         bob.join(&add.welcome(), &tree).unwrap();
@@ -826,14 +1443,14 @@ mod tests {
     fn process_commit_merges_and_reports_commit_kind() {
         let (mut alice, gid) = alice_with_group(None);
         let (mut bob, bob_kp) = bob_key_package("bob", None);
-        let add = alice.add_member(&gid, &bob_kp).unwrap();
+        let add = alice.add_member(&gid, &bob_kp, None).unwrap();
         alice.merge_commit(&gid).unwrap();
         let tree = alice.export_tree(&gid).unwrap();
         bob.join(&add.welcome(), &tree).unwrap();
 
         // Carol joins via a Commit that Bob processes: kind "commit", epoch advances.
         let (_carol, carol_kp) = bob_key_package("carol", None);
-        let add2 = alice.add_member(&gid, &carol_kp).unwrap();
+        let add2 = alice.add_member(&gid, &carol_kp, None).unwrap();
         alice.merge_commit(&gid).unwrap();
         let decoded = bob.process(&gid, &add2.commit()).unwrap();
         assert_eq!(decoded.kind(), "commit");
@@ -857,5 +1474,218 @@ mod tests {
         let mut restored = MlsClient::new(Some(blob.into_boxed_slice())).unwrap();
         restored.load_identity("alice", &pubkey).unwrap();
         assert!(restored.has_group(&gid));
+    }
+
+    /// The client as it comes back after a restart: its exported state and nothing held in memory.
+    fn restarted(client: &MlsClient, name: &str, sig_pub: &[u8]) -> MlsClient {
+        let state = client.export_state().unwrap();
+        let mut again = MlsClient::new(Some(state.into_boxed_slice())).unwrap();
+        again.load_identity(name, sig_pub).unwrap();
+        again
+    }
+
+    fn pending(client: &MlsClient, gid: &[u8]) -> Option<Vec<u8>> {
+        client.pending_commit(gid).unwrap()
+    }
+
+    fn welcomes(client: &MlsClient, gid: &[u8]) -> Vec<serde_json::Value> {
+        serde_json::from_str(&client.undelivered_welcomes(gid).unwrap()).unwrap()
+    }
+
+    /// Join from a queued Welcome, as the invitee does with what the delivery service hands over.
+    fn join_queued(joiner: &mut MlsClient, queued: &serde_json::Value) {
+        let bytes = |field: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(queued[field].as_str().unwrap())
+                .unwrap()
+        };
+        joiner
+            .join_group(&bytes("welcome"), &bytes("tree"))
+            .unwrap();
+    }
+
+    fn says(from: &mut MlsClient, to: &mut MlsClient, gid: &[u8], line: &str) {
+        let ct = from.encrypt(gid, line.as_bytes()).unwrap();
+        assert_eq!(
+            to.process_message(gid, &ct).unwrap().content(),
+            line.as_bytes()
+        );
+    }
+
+    /// Alice with a staged, unmerged add of Bob that names him as the invitee.
+    fn alice_adding_bob() -> (MlsClient, Vec<u8>, MlsClient, Vec<u8>, Vec<u8>) {
+        let mut alice = MlsClient::new(None).unwrap();
+        let alice_pub = alice.create_identity("alice").unwrap();
+        let gid = alice.create_group(None).unwrap();
+        let (bob, kp) = bob_key_package("bob", None);
+        let add = alice.add_member(&gid, &kp, Some("bob-id".into())).unwrap();
+        (alice, alice_pub, bob, gid, add.commit)
+    }
+
+    #[test]
+    fn a_staged_commit_is_merged_after_a_restart() {
+        let (alice, alice_pub, mut bob, gid, commit) = alice_adding_bob();
+        let mut alice = restarted(&alice, "alice", &alice_pub);
+
+        assert_eq!(pending(&alice, &gid), Some(commit));
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 0.0);
+        assert!(welcomes(&alice, &gid).is_empty());
+
+        alice.merge_commit(&gid).unwrap();
+        assert_eq!(pending(&alice, &gid), None);
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 1.0);
+        let queued = welcomes(&alice, &gid);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["userId"], "bob-id");
+        join_queued(&mut bob, &queued[0]);
+        says(&mut alice, &mut bob, &gid, "after the restart");
+    }
+
+    #[test]
+    fn a_staged_commit_is_cleared_after_a_restart() {
+        let (alice, alice_pub, _bob, gid, _commit) = alice_adding_bob();
+        let mut alice = restarted(&alice, "alice", &alice_pub);
+
+        alice.clear_commit(&gid).unwrap();
+        assert_eq!(pending(&alice, &gid), None);
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 0.0);
+        assert_eq!(members(&alice, &gid).len(), 1);
+        assert!(welcomes(&alice, &gid).is_empty());
+
+        // Nothing is left staged: the next Commit goes through.
+        let (_carol, carol_kp) = bob_key_package("carol", None);
+        alice.add_member(&gid, &carol_kp, None).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 1.0);
+        // An add that named no invitee queues nothing.
+        assert!(welcomes(&alice, &gid).is_empty());
+    }
+
+    #[test]
+    fn my_own_commit_read_back_is_merged() {
+        let (alice, alice_pub, mut bob, gid, commit) = alice_adding_bob();
+        let mut alice = restarted(&alice, "alice", &alice_pub);
+
+        assert_eq!(
+            alice.process_message(&gid, &commit).unwrap().kind(),
+            "commit"
+        );
+        assert_eq!(pending(&alice, &gid), None);
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 1.0);
+        join_queued(&mut bob, &welcomes(&alice, &gid)[0]);
+        says(&mut bob, &mut alice, &gid, "hello");
+
+        // Read a second time it is an old message, not a second merge.
+        assert!(alice.process_message(&gid, &commit).is_err());
+        assert_eq!(welcomes(&alice, &gid).len(), 1);
+    }
+
+    #[test]
+    fn a_staged_removal_and_renewal_are_recognised_when_read_back() {
+        let (alice, alice_pub, mut bob, bob_pub, gid) = certificated_pair();
+        let mut alice = alice;
+
+        let renewal = alice.update_certificate(&gid, b"cert-alice-2").unwrap();
+        let mut alice = restarted(&alice, "alice", &alice_pub);
+        assert_eq!(pending(&alice, &gid), Some(renewal.clone()));
+        alice.process_message(&gid, &renewal).unwrap();
+        bob.process_message(&gid, &renewal).unwrap();
+        assert_eq!(cert_of(&bob, &gid, &alice_pub), b64(b"cert-alice-2"));
+
+        let bob_index = members(&alice, &gid)
+            .iter()
+            .find(|m| m["sig_pub"] == b64(&bob_pub))
+            .unwrap()["index"]
+            .as_u64()
+            .unwrap() as u32;
+        let removal = alice.remove_members(&gid, vec![bob_index]).unwrap();
+        let mut alice = restarted(&alice, "alice", &alice_pub);
+        assert_eq!(pending(&alice, &gid), Some(removal.clone()));
+        alice.process_message(&gid, &removal).unwrap();
+        assert_eq!(members(&alice, &gid).len(), 1);
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 3.0);
+    }
+
+    #[test]
+    fn another_members_commit_drops_the_staged_one() {
+        let (mut alice, alice_pub, mut bob, _bob_pub, gid) = certificated_pair();
+        let (_carol, carol_kp) = bob_key_package("carol", Some(b"cert-carol-1"));
+        alice
+            .add_member(&gid, &carol_kp, Some("carol-id".into()))
+            .unwrap();
+        let winner = bob.update_certificate(&gid, b"cert-bob-2").unwrap();
+        bob.merge_commit(&gid).unwrap();
+
+        let mut alice = restarted(&alice, "alice", &alice_pub);
+        assert_eq!(
+            alice.process_message(&gid, &winner).unwrap().kind(),
+            "commit"
+        );
+
+        assert_eq!(pending(&alice, &gid), None);
+        assert_eq!(members(&alice, &gid).len(), 2);
+        assert!(welcomes(&alice, &gid).is_empty());
+        says(&mut alice, &mut bob, &gid, "same epoch again");
+        // The dropped add can be staged again on the winner.
+        alice.add_member(&gid, &carol_kp, None).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        assert_eq!(alice.group_epoch(&gid).unwrap(), 3.0);
+    }
+
+    #[test]
+    fn queued_welcomes_survive_a_restart_until_dropped() {
+        let (mut alice, alice_pub, mut bob, gid, _commit) = alice_adding_bob();
+        alice.merge_commit(&gid).unwrap();
+        let (mut carol, carol_kp) = bob_key_package("carol", None);
+        alice
+            .add_member(&gid, &carol_kp, Some("carol-id".into()))
+            .unwrap();
+        alice.merge_commit(&gid).unwrap();
+
+        let mut alice = restarted(&alice, "alice", &alice_pub);
+        let queued = welcomes(&alice, &gid);
+        assert_eq!(
+            [&queued[0]["userId"], &queued[1]["userId"]],
+            ["bob-id", "carol-id"]
+        );
+        // Each tree belongs to its own epoch, so the earlier invitee still joins after the later add.
+        join_queued(&mut bob, &queued[0]);
+        join_queued(&mut carol, &queued[1]);
+        assert_eq!(bob.group_epoch(&gid).unwrap(), 1.0);
+        assert_eq!(carol.group_epoch(&gid).unwrap(), 2.0);
+
+        alice
+            .drop_welcome(&gid, queued[0]["welcome"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(welcomes(&alice, &gid), [queued[1].clone()]);
+    }
+
+    #[test]
+    fn a_device_that_joins_again_forgets_the_welcomes_of_its_old_copy() {
+        let (mut alice, _alice_pub, mut bob, bob_pub, gid) = certificated_pair();
+        let (_carol, carol_kp) = bob_key_package("carol", Some(b"cert-carol-1"));
+        let add = bob
+            .add_member(&gid, &carol_kp, Some("carol-id".into()))
+            .unwrap();
+        bob.merge_commit(&gid).unwrap();
+        alice.process_message(&gid, &add.commit).unwrap();
+
+        let bob_index = members(&alice, &gid)
+            .iter()
+            .find(|m| m["sig_pub"] == b64(&bob_pub))
+            .unwrap()["index"]
+            .as_u64()
+            .unwrap() as u32;
+        let removal = alice.remove_members(&gid, vec![bob_index]).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        bob.process_message(&gid, &removal).unwrap();
+        assert_eq!(welcomes(&bob, &gid).len(), 1);
+
+        let kp = bob.create_key_package().unwrap();
+        let again = alice.add_member(&gid, &kp, None).unwrap();
+        alice.merge_commit(&gid).unwrap();
+        bob.join_group(&again.welcome, &alice.export_tree(&gid).unwrap())
+            .unwrap();
+        assert!(welcomes(&bob, &gid).is_empty());
     }
 }

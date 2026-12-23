@@ -2,9 +2,10 @@
 name = "hushgard-mls"
 version = "1.0.0"
 edition = "2021"
-description = "OpenMLS (RFC 9420) wrapped as WASM for Hushgard high_security chats (H1-H9)"
+description = "OpenMLS (RFC 9420) compiled to WebAssembly for Hushgard's high-security chats"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Nickbur/hushgard_mls"
+homepage = "https://github.com/Nickbur/hushgard_mls#readme"
 
 [lib]
 name = "hushgard_mls"
@@ -13,17 +14,23 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 wasm-bindgen = "0.2"
 # `js` feature = wasm support (secure randomness + time via browser APIs).
-openmls = { version = "0.6", features = ["js"] }
-openmls_rust_crypto = "0.3"
-openmls_traits = "0.3"
-openmls_basic_credential = "0.3"
-tls_codec = "0.4"
+# Pinned to the release candidate that carries the hybrid post-quantum suite
+# MLS_128_MLKEM768P256_AES128GCM_SHA256_P256 (draft-ietf-mls-pq-ciphersuites); move to 0.10.0
+# when it is released.
+openmls = { version = "=0.10.0-rc.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "=0.5.0-rc.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.7.0-rc.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = "=0.7.0-rc.4"
+openmls_memory_storage = { version = "=0.7.0-rc.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
+tls_codec = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-# On wasm32-unknown-unknown, getrandom must use the browser crypto (js feature),
-# otherwise the crypto provider fails to link.
-getrandom = { version = "0.2", features = ["js"] }
+
+# The browser build takes randomness and time from the browser (`js`); native test runs must not, or
+# every test that creates a key calls a JS import that doesn't exist there.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+openmls = { version = "=0.10.0-rc.4", features = ["js", "draft-ietf-mls-pq-ciphersuites"] }
 
 [profile.release]
 opt-level = "s"
