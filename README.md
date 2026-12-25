@@ -29,13 +29,14 @@ Every device in such a chat has its own key and must be vouched for by the organ
 - Renews the certificate in a group the device already belongs to: a self-update Commit carries the new chain under the same signature key, so short-lived certificates work in long-lived chats.
 - Checks a published KeyPackage before anyone is added: both signatures, the lifetime and the ciphersuite.
 - Reports the signature key of every leaf next to its certificate chain. MLS treats the chain as opaque bytes, so the application has to verify it against its CA and require the certificate's public key to equal that signature key. Without the second check, a member could carry someone else's certificate.
+- Says who wrote every message and who made every Commit: the leaf MLS verified the signature against, with its signature key and credential, as it was in the epoch of the message. The application has to compare it with the author its delivery service claims and drop a message where they differ, or the service could put one member's words under another's name. A Commit is already merged by then, so a committer who fails the check can only be warned about and removed. [SECURITY.md](SECURITY.md) lists the checks.
 - Adds and removes members in two steps. The Commit goes to the delivery service first and is merged only after the service accepts it, so a client's state never runs ahead of the group when another member's Commit wins the epoch.
 - Finishes a Commit after a restart. A staged Commit is part of the exported state: `process` merges it when the delivery service's log hands the same bytes back, and drops it when another member's Commit took the epoch. The Welcome of an add waits there until it is delivered.
 - Lets a removed device come back: a Welcome that adds it again replaces the copy of the group it kept, while a device that is still a member keeps refusing a second Welcome. `has_group` is false for a group the device was removed from.
 - Keeps the message keys of the last three epochs, so a message sent just before a Commit still opens after it; anything older is gone.
 - Derives the media key for a call from the current epoch: an MLS exporter secret bound to the call id. Every Commit changes it, so a removed member can't derive the key of a later epoch.
 - Exports its whole state (keys and groups) as one blob for the app to keep encrypted at rest, and refuses a corrupt blob instead of starting half empty.
-- Rejects bare Proposals and any other message outside the protocol instead of dropping them silently.
+- Rejects bare Proposals, external Commits and any other message outside the protocol instead of dropping them silently.
 
 ## Example
 
@@ -66,6 +67,8 @@ bob.join(welcome, ratchetTree);
 
 const ciphertext = alice.encrypt(groupId, encoder.encode('The contract draft is in the shared folder'));
 const decoded = bob.process(groupId, ciphertext); // decoded.kind === 'application'
+// The author as MLS verified it. Drop the message if it isn't who your delivery service named.
+const sender = JSON.parse(decoded.sender); // { index, sig_pub, cert, credential_type, identity }
 const text = new TextDecoder().decode(decoded.content);
 
 // Keep the state encrypted at rest and restore it later with new MlsClient(state).
@@ -90,13 +93,14 @@ In Node.js, hand `init` the wasm bytes: `await init({ module_or_path: readFileSy
 `MlsClient` takes and returns bytes as `Uint8Array`.
 
 - Identity: `create_identity(name)` returns the public signature key (a 65-byte uncompressed P-256 point), `load_identity(name, sigPub)` restores it, `set_certificate(chain)` switches to the X.509 credential for new KeyPackages and groups, `create_key_package()` makes a KeyPackage to publish.
-- Groups: `create_group(groupId?)`, `has_group`, `group_epoch`, `group_members` returns JSON `[{ "index", "sig_pub", "cert" }]`, `member_certificates` returns the chains alone. `sig_pub` and `cert` are base64, and `cert` is empty for a Basic credential.
+- Groups: `create_group(groupId?)`, `has_group`, `group_epoch`, `delete_group(groupId)` erases one group's secrets, keys and staged data and leaves the others and the identity alone (persist the state afterwards), `group_members` returns JSON `[{ "index", "sig_pub", "cert" }]`, `member_certificates` returns the chains alone. `sig_pub` and `cert` are base64, and `cert` is empty for a Basic credential.
 - KeyPackages: `key_package_info(keyPackage)` validates one and returns JSON `{ "sig_pub", "cert" }`. It throws on a KeyPackage that is malformed, forged, expired or made for another ciphersuite.
 - Membership: `add_member(groupId, keyPackage, invitee?)` returns `{ commit, welcome }`, `remove_members(groupId, leafIndices)` and `update_certificate(groupId, chain)` return a Commit. Each of the three is staged: call `merge_commit` once the delivery service accepts the Commit or `clear_commit` if it rejects it. `export_tree` and `join(welcome, ratchetTree)` bring a new member in.
 - Recovery: save `export_state()` before sending a Commit. `pending_commit(groupId)` returns the staged bytes (`undefined` when there are none), to send again if the service holds nothing for that epoch. With `invitee`, `undelivered_welcomes(groupId)` returns JSON `[{ "userId", "welcome", "tree" }]` (base64) after the merge, and `drop_welcome(groupId, welcome)` removes a delivered one.
-- Messages: `encrypt(groupId, plaintext)` and `process(groupId, message)`, which returns `{ kind, content }` with `kind` either `application` or `commit`.
+- Messages: `encrypt(groupId, plaintext)` and `process(groupId, message)`, which returns `{ kind, content, sender }` with `kind` either `application` or `commit`.
+- Sender: `sender` is JSON `{ "index", "sig_pub", "cert", "credential_type", "identity" }` for the author of a message or the committer of a Commit. `credential_type` is `x509` (`cert` holds the base64 chain, `identity` is empty) or `basic` (`identity` holds the base64 name, `cert` is empty). It describes the leaf in the epoch of the message, so `index` may since belong to another device: judge the author by `sig_pub` and `cert`.
 - Calls: `export_call_secret(groupId, callId)` returns 32 bytes.
-- State: `export_state()` and `new MlsClient(state)`.
+- State: `export_state()` and `new MlsClient(state)`. A state saved by an earlier build has no signature keys for its past epochs, so messages of up to three epochs before the upgrade are refused, once.
 
 `ciphersuite()` returns the ciphersuite id (`0x0012`).
 
