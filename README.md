@@ -134,7 +134,7 @@ I release by tagging a commit `vX.Y.Z`. The [release workflow](.github/workflows
 
 ## License
 
-[GNU Affero General Public License v3.0](LICENSE). You can run, study, change and share the code. If you run a modified version for others over a network, the AGPL requires you to offer them its source.
+[GNU Affero General Public License v3.0](LICENSE).
 
 The Hushgard apps, server software and services are separate products and aren't part of this repository. I build them: [hushgard.com](https://hushgard.com), [burakov.net](https://burakov.net).
 
